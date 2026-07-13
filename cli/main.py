@@ -1,0 +1,288 @@
+"""
+cli/main.py — Command-Line Interface
+══════════════════════════════════════
+Commands:
+  python -m cli.main run      --config experiment.json
+  python -m cli.main list
+  python -m cli.main show     --id exp_abc12345
+  python -m cli.main export   --id exp_abc12345 --format json
+  python -m cli.main delete   --id exp_abc12345
+  python -m cli.main quick    --file tasks.txt
+"""
+
+import argparse
+import json
+import sys
+import os
+import logging
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s | %(message)s"
+)
+for noisy in ("httpx", "anthropic", "urllib3"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def cmd_run(args):
+    """Run an experiment from a config JSON file."""
+    from core.harness import ABTestHarness
+
+    with open(args.config) as f:
+        cfg = json.load(f)
+
+    harness = ABTestHarness.create(
+        name=cfg["name"],
+        description=cfg.get("description", ""),
+        repeats=cfg.get("repeats", 3),
+        judge_model=cfg.get("judge_model", "claude-haiku-4-5-20251001"),
+        correct_bias=cfg.get("correct_bias", True),
+        max_concurrent=cfg.get("max_concurrent", 5),
+        criteria=cfg.get("criteria"),
+        budget_usd=cfg.get("budget_usd"),
+        db_path=args.db,
+    )
+
+    for v in cfg["variants"]:
+        harness.add_variant(
+            name=v["name"],
+            template=v["template"],
+            system_prompt=v.get("system_prompt"),
+            model=v.get("model", "claude-haiku-4-5-20251001"),
+            temperature=v.get("temperature", 0.7),
+        )
+
+    tasks = cfg.get("tasks", [])
+    for t in tasks:
+        if isinstance(t, str):
+            harness.add_task(t)
+        elif isinstance(t, dict):
+            harness.add_task(t["input"], expected_output=t.get("expected_output"),
+                             category=t.get("category", "general"))
+
+    if cfg.get("task_file"):
+        harness.add_tasks_from_file(cfg["task_file"])
+
+    print(f"\n🚀 Starting experiment: {cfg['name']}")
+    print(f"   Variants: {len(harness._variants)}")
+    print(f"   Tasks:    {len(harness._tasks)}")
+    print(f"   Repeats:  {harness.config.repeats_per_task}")
+    print()
+
+    results = harness.run(show_progress=True)
+    results.print_report()
+
+    if args.output:
+        results.export_json(args.output)
+
+
+def cmd_list(args):
+    """List all experiments in the database."""
+    from storage.database import Database
+    from cli.display import print_experiment_list
+
+    db = Database(args.db)
+    experiments = db.list_experiments(limit=50)
+    print_experiment_list(experiments)
+
+
+def cmd_show(args):
+    """Show results for a specific experiment."""
+    from storage.database import Database
+    from analysis.stats import ExperimentAnalyser
+    from core.models import ExperimentConfig
+    from core.harness import ExperimentResults
+    from core.models import WinReason
+    import json
+
+    db = Database(args.db)
+    exp = db.get_experiment(args.id)
+    if not exp:
+        print(f"Experiment not found: {args.id}")
+        sys.exit(1)
+
+    config_data = json.loads(exp["config_json"])
+    config = ExperimentConfig(**{k: v for k, v in config_data.items()
+                                  if k in ExperimentConfig.__dataclass_fields__})
+
+    variants = db.get_variants(args.id)
+    analyser = ExperimentAnalyser(db)
+    variant_results = analyser.compute_results(args.id, variants)
+    winner, reason, analysis = analyser.determine_winner(variant_results)
+    report = analyser.build_report(args.id, variants, variant_results, winner, reason, analysis, config)
+
+    results = ExperimentResults(
+        experiment_id=args.id,
+        experiment_name=exp["name"],
+        variant_results=variant_results,
+        winner=winner,
+        winner_reason=reason,
+        analysis=analysis,
+        raw_report=report,
+    )
+    results.print_report()
+
+
+def cmd_export(args):
+    """Export experiment results to JSON or CSV."""
+    from storage.database import Database
+    from analysis.stats import ExperimentAnalyser
+    from core.models import ExperimentConfig, WinReason
+    from core.harness import ExperimentResults
+    import json
+
+    db = Database(args.db)
+    exp = db.get_experiment(args.id)
+    if not exp:
+        print(f"Experiment not found: {args.id}")
+        sys.exit(1)
+
+    config_data = json.loads(exp["config_json"])
+    config = ExperimentConfig(**{k: v for k, v in config_data.items()
+                                  if k in ExperimentConfig.__dataclass_fields__})
+    variants = db.get_variants(args.id)
+    analyser = ExperimentAnalyser(db)
+    variant_results = analyser.compute_results(args.id, variants)
+    winner, reason, analysis = analyser.determine_winner(variant_results)
+    report = analyser.build_report(args.id, variants, variant_results, winner, reason, analysis, config)
+
+    results = ExperimentResults(
+        experiment_id=args.id,
+        experiment_name=exp["name"],
+        variant_results=variant_results,
+        winner=winner, winner_reason=reason,
+        analysis=analysis, raw_report=report,
+    )
+
+    fmt = args.format.lower()
+    out = args.output or f"{args.id}.{fmt}"
+    if fmt == "json":
+        results.export_json(out)
+    elif fmt == "csv":
+        results.export_csv(out)
+    else:
+        print(f"Unknown format: {fmt}. Use json or csv.")
+
+
+def cmd_delete(args):
+    """Delete an experiment and all its data."""
+    from storage.database import Database
+
+    db = Database(args.db)
+    exp = db.get_experiment(args.id)
+    if not exp:
+        print(f"Experiment not found: {args.id}")
+        sys.exit(1)
+
+    confirm = input(f"Delete '{exp['name']}' ({args.id})? [y/N] ")
+    if confirm.lower() == "y":
+        db.delete_experiment(args.id)
+        print(f"Deleted: {args.id}")
+    else:
+        print("Cancelled.")
+
+
+def cmd_quick(args):
+    """Quick experiment from command line — no config file needed."""
+    from core.harness import ABTestHarness
+    import sys
+
+    print("Quick A/B Test Setup")
+    print("═" * 40)
+
+    name = input("Experiment name: ").strip() or "Quick Test"
+    print("\nEnter prompt variants (template must contain {{task}}):")
+
+    variants = []
+    i = 1
+    while True:
+        vname = input(f"  Variant {i} name (or Enter to finish): ").strip()
+        if not vname:
+            break
+        tmpl = input(f"  Variant {i} template: ").strip()
+        if "{{task}}" not in tmpl:
+            print("  ⚠ Template must contain {{task}} — adding it at the end")
+            tmpl += " {{task}}"
+        variants.append((vname, tmpl))
+        i += 1
+
+    if len(variants) < 2:
+        print("Need at least 2 variants.")
+        sys.exit(1)
+
+    print("\nEnter test tasks (one per line, empty line to finish):")
+    tasks = []
+    while True:
+        t = input("  Task: ").strip()
+        if not t:
+            break
+        tasks.append(t)
+
+    if not tasks:
+        print("Need at least 1 task.")
+        sys.exit(1)
+
+    harness = ABTestHarness.create(name=name, db_path=args.db)
+    for vname, tmpl in variants:
+        harness.add_variant(vname, tmpl)
+    harness.add_tasks(tasks)
+
+    print(f"\n🚀 Running {len(variants)} variants × {len(tasks)} tasks × 3 repeats...")
+    results = harness.run(show_progress=True)
+    results.print_report()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Prompt A/B Testing Harness",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python -m cli.main run --config examples/sentiment.json
+  python -m cli.main list
+  python -m cli.main show --id exp_abc12345
+  python -m cli.main export --id exp_abc12345 --format json
+  python -m cli.main quick
+        """
+    )
+    parser.add_argument("--db", default="prompt_ab.db", help="Database path")
+
+    subs = parser.add_subparsers(dest="command")
+
+    p_run = subs.add_parser("run", help="Run an experiment from a config JSON")
+    p_run.add_argument("--config", required=True, help="Path to experiment config JSON")
+    p_run.add_argument("--output", help="Path for JSON output report")
+
+    p_list = subs.add_parser("list", help="List all experiments")
+
+    p_show = subs.add_parser("show", help="Show results for an experiment")
+    p_show.add_argument("--id", required=True, help="Experiment ID")
+
+    p_export = subs.add_parser("export", help="Export experiment results")
+    p_export.add_argument("--id", required=True)
+    p_export.add_argument("--format", default="json", choices=["json", "csv"])
+    p_export.add_argument("--output", help="Output file path")
+
+    p_delete = subs.add_parser("delete", help="Delete an experiment")
+    p_delete.add_argument("--id", required=True)
+
+    p_quick = subs.add_parser("quick", help="Interactive quick setup")
+
+    args = parser.parse_args()
+
+    cmds = {
+        "run": cmd_run, "list": cmd_list, "show": cmd_show,
+        "export": cmd_export, "delete": cmd_delete, "quick": cmd_quick,
+    }
+
+    if not args.command:
+        parser.print_help()
+        return
+
+    cmds[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

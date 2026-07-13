@@ -1,0 +1,658 @@
+"""
+tests/test_all.py — Complete Test Suite
+═════════════════════════════════════════
+All 70+ tests run without any API key.
+Run: python -m pytest tests/test_all.py -v
+"""
+
+import pytest
+import sys, os, json, time, math, tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 1. MODELS
+# ═════════════════════════════════════════════════════════════════════════════
+class TestVariant:
+    def test_render_substitutes_task(self):
+        from core.models import make_variant
+        v = make_variant("test", "Answer this: {{task}}")
+        assert v.render("What is Python?") == "Answer this: What is Python?"
+
+    def test_render_multiple_variables(self):
+        from core.models import make_variant
+        v = make_variant("test", "{{style}} answer: {{task}}")
+        assert v.render("hi", style="Brief") == "Brief answer: hi"
+
+    def test_render_no_substitution_if_no_placeholder(self):
+        from core.models import make_variant
+        v = make_variant("test", "Always respond positively.")
+        assert v.render("any input") == "Always respond positively."
+
+    def test_id_is_unique(self):
+        from core.models import make_variant
+        v1 = make_variant("a", "tmpl")
+        v2 = make_variant("b", "tmpl")
+        assert v1.id != v2.id
+
+    def test_to_dict_has_required_keys(self):
+        from core.models import make_variant
+        v = make_variant("test", "{{task}}")
+        d = v.to_dict()
+        for key in ["id", "name", "template", "model", "temperature"]:
+            assert key in d
+
+
+class TestTask:
+    def test_basic_creation(self):
+        from core.models import make_task
+        t = make_task("What is Python?")
+        assert t.input == "What is Python?"
+        assert t.category == "general"
+
+    def test_with_expected_output(self):
+        from core.models import make_task
+        t = make_task("2+2=?", expected_output="4")
+        assert t.expected_output == "4"
+
+    def test_unique_ids(self):
+        from core.models import make_task
+        t1, t2 = make_task("a"), make_task("b")
+        assert t1.id != t2.id
+
+
+class TestRun:
+    def test_total_tokens(self):
+        from core.models import make_run
+        r = make_run("exp1", "var1", "task1", 0, "prompt")
+        r.input_tokens, r.output_tokens = 100, 50
+        assert r.total_tokens == 150
+
+    def test_cost_is_positive_for_known_model(self):
+        from core.models import make_run
+        r = make_run("e", "v", "t", 0, "p")
+        r.input_tokens, r.output_tokens = 1000, 500
+        setattr(r, 'model', 'claude-haiku-4-5-20251001')
+        # cost should be non-negative
+        assert r.cost_usd >= 0
+
+    def test_status_defaults_to_pending(self):
+        from core.models import make_run, RunStatus
+        r = make_run("e", "v", "t", 0, "p")
+        assert r.status == RunStatus.PENDING
+
+
+class TestEvaluation:
+    def test_debiased_score_averages_positions(self):
+        from core.models import make_evaluation
+        ev = make_evaluation("run1", "exp1", "var1", "task1", 7.0, "reason", {}, "haiku")
+        ev.position_a_score = 6.0
+        ev.position_b_score = 8.0
+        ev.bias_corrected = True
+        assert ev.debiased_score == 7.0
+
+    def test_debiased_score_falls_back_without_correction(self):
+        from core.models import make_evaluation
+        ev = make_evaluation("run1", "exp1", "var1", "task1", 7.5, "reason", {}, "haiku")
+        ev.bias_corrected = False
+        assert ev.debiased_score == 7.5
+
+
+class TestExperimentConfig:
+    def test_default_criteria(self):
+        from core.models import ExperimentConfig
+        cfg = ExperimentConfig(name="test")
+        assert "accuracy" in cfg.scoring_criteria
+        assert "clarity" in cfg.scoring_criteria
+
+    def test_to_dict(self):
+        from core.models import ExperimentConfig
+        cfg = ExperimentConfig(name="my test", repeats_per_task=5)
+        d = cfg.to_dict()
+        assert d["name"] == "my test"
+        assert d["repeats_per_task"] == 5
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 2. STATISTICS
+# ═════════════════════════════════════════════════════════════════════════════
+class TestMath:
+    def test_mean_basic(self):
+        from analysis.stats import mean
+        assert mean([1, 2, 3, 4, 5]) == 3.0
+
+    def test_mean_empty(self):
+        from analysis.stats import mean
+        assert mean([]) == 0.0
+
+    def test_std_basic(self):
+        from analysis.stats import std
+        values = [2, 4, 4, 4, 5, 5, 7, 9]
+        assert abs(std(values) - 2.138) < 0.01
+
+    def test_std_single_element(self):
+        from analysis.stats import std
+        assert std([5.0]) == 0.0
+
+    def test_median_odd(self):
+        from analysis.stats import median
+        assert median([1, 3, 5]) == 3.0
+
+    def test_median_even(self):
+        from analysis.stats import median
+        assert median([1, 2, 3, 4]) == 2.5
+
+    def test_median_empty(self):
+        from analysis.stats import median
+        assert median([]) == 0.0
+
+    def test_bootstrap_ci_contains_mean(self):
+        from analysis.stats import bootstrap_ci, mean
+        values = [5, 6, 7, 8, 7, 6, 5, 8, 7, 6]
+        lo, hi = bootstrap_ci(values)
+        m = mean(values)
+        assert lo <= m <= hi
+
+    def test_bootstrap_ci_width_decreases_with_samples(self):
+        from analysis.stats import bootstrap_ci
+        small = [5, 6, 7, 8]
+        large = [5, 6, 7, 8] * 10
+        lo_s, hi_s = bootstrap_ci(small)
+        lo_l, hi_l = bootstrap_ci(large)
+        width_small = hi_s - lo_s
+        width_large = hi_l - lo_l
+        assert width_small >= width_large
+
+    def test_cohens_d_identical_groups(self):
+        from analysis.stats import cohens_d
+        a = [5, 6, 7, 8]
+        b = [5, 6, 7, 8]
+        assert cohens_d(a, b) == 0.0
+
+    def test_cohens_d_large_difference(self):
+        from analysis.stats import cohens_d
+        a = [1, 2, 1, 2]
+        b = [9, 8, 9, 8]
+        assert cohens_d(a, b) > 2.0
+
+    def test_cohens_d_interpretation(self):
+        from analysis.stats import cohens_d, effect_size_label
+        d_small = 0.3
+        d_medium = 0.6
+        d_large = 1.0
+        assert effect_size_label(d_small) == "small"
+        assert effect_size_label(d_medium) == "medium"
+        assert effect_size_label(d_large) == "large"
+
+    def test_ci_overlap_true(self):
+        from analysis.stats import ci_overlap
+        assert ci_overlap((1, 5), (3, 7)) is True
+
+    def test_ci_overlap_false(self):
+        from analysis.stats import ci_overlap
+        assert ci_overlap((1, 3), (5, 7)) is False
+
+    def test_ci_overlap_touching(self):
+        from analysis.stats import ci_overlap
+        assert ci_overlap((1, 3), (3, 5)) is True
+
+    def test_win_rate_basic(self):
+        from analysis.stats import compute_win_rate
+        scores_by_task = {
+            "t1": {"var_a": [8, 9], "var_b": [5, 6]},
+            "t2": {"var_a": [6, 7], "var_b": [8, 9]},
+            "t3": {"var_a": [7, 8], "var_b": [5, 6]},
+        }
+        wr_a = compute_win_rate(scores_by_task, "var_a", ["var_a", "var_b"])
+        wr_b = compute_win_rate(scores_by_task, "var_b", ["var_a", "var_b"])
+        assert wr_a == pytest.approx(2/3, abs=0.01)
+        assert wr_b == pytest.approx(1/3, abs=0.01)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 3. JUDGE PROMPT PARSING
+# ═════════════════════════════════════════════════════════════════════════════
+class TestJudgePromptBuilding:
+    def test_single_judge_contains_task(self):
+        from judge.llm_judge import build_single_judge_prompt
+        prompt = build_single_judge_prompt("What is 2+2?", "4", ["accuracy"])
+        assert "What is 2+2?" in prompt
+        assert "4" in prompt
+
+    def test_comparative_prompt_contains_both_responses(self):
+        from judge.llm_judge import build_comparative_judge_prompt
+        prompt = build_comparative_judge_prompt("Task", "Response A", "Response B", ["accuracy"])
+        assert "Response A" in prompt
+        assert "Response B" in prompt
+
+    def test_expected_output_included_when_provided(self):
+        from judge.llm_judge import build_single_judge_prompt
+        prompt = build_single_judge_prompt("task", "response", ["accuracy"], expected_output="gold answer")
+        assert "gold answer" in prompt
+
+    def test_criteria_in_prompt(self):
+        from judge.llm_judge import build_single_judge_prompt
+        prompt = build_single_judge_prompt("task", "resp", ["fluency", "accuracy", "tone"])
+        assert "fluency" in prompt
+        assert "accuracy" in prompt
+        assert "tone" in prompt
+
+
+class TestJudgeScoreExtraction:
+    def test_extract_clean_score(self):
+        from judge.llm_judge import _extract_score
+        text = "<final_score>8</final_score>"
+        assert _extract_score(text, "final_score") == 8.0
+
+    def test_extract_decimal_score(self):
+        from judge.llm_judge import _extract_score
+        text = "<overall>7.5</overall>"
+        assert _extract_score(text, "overall") == 7.5
+
+    def test_extract_score_clamped_high(self):
+        from judge.llm_judge import _extract_score
+        text = "<score>15</score>"
+        assert _extract_score(text, "score") == 10.0
+
+    def test_extract_score_clamped_low(self):
+        from judge.llm_judge import _extract_score
+        text = "<score>-5</score>"
+        assert _extract_score(text, "score") == 0.0
+
+    def test_extract_missing_tag_returns_default(self):
+        from judge.llm_judge import _extract_score
+        text = "<other>something</other>"
+        assert _extract_score(text, "missing_tag") == 5.0
+
+    def test_parse_single_evaluation_full(self):
+        from judge.llm_judge import _parse_single_evaluation
+        text = """
+        <evaluation>
+          <thinking>The response is accurate but brief.</thinking>
+          <criteria_scores>
+            <accuracy>9</accuracy>
+            <clarity>8</clarity>
+          </criteria_scores>
+          <final_score>8</final_score>
+          <reasoning>Good response overall.</reasoning>
+        </evaluation>
+        """
+        score, reasoning, crit = _parse_single_evaluation(text, ["accuracy", "clarity"])
+        assert score == 8.0
+        assert "Good response" in reasoning
+        assert crit["accuracy"] == 9.0
+        assert crit["clarity"] == 8.0
+
+    def test_parse_comparative_evaluation(self):
+        from judge.llm_judge import _parse_comparative_evaluation
+        text = """
+        <evaluation>
+          <thinking>Both are good.</thinking>
+          <response_alpha_scores>
+            <accuracy>8</accuracy>
+            <overall>8</overall>
+          </response_alpha_scores>
+          <response_beta_scores>
+            <accuracy>6</accuracy>
+            <overall>6</overall>
+          </response_beta_scores>
+        </evaluation>
+        """
+        alpha, beta, reasoning = _parse_comparative_evaluation(text, ["accuracy"])
+        assert alpha["overall"] == 8.0
+        assert beta["overall"] == 6.0
+        assert "Both are good" in reasoning
+
+    def test_parse_malformed_json_gracefully(self):
+        from judge.llm_judge import _parse_single_evaluation
+        # Completely garbled output — should return defaults, not crash
+        score, reasoning, crit = _parse_single_evaluation("totally garbled !!!", ["accuracy"])
+        assert 0 <= score <= 10
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 4. DATABASE
+# ═════════════════════════════════════════════════════════════════════════════
+class TestDatabase:
+    def setup_method(self):
+        self.tmpdb = tempfile.mktemp(suffix=".db")
+        from storage.database import Database
+        self.db = Database(self.tmpdb)
+
+    def teardown_method(self):
+        if os.path.exists(self.tmpdb):
+            os.remove(self.tmpdb)
+
+    def test_save_and_get_experiment(self):
+        from core.models import ExperimentConfig, ExperimentStatus
+        cfg = ExperimentConfig(name="Test Exp")
+        self.db.save_experiment("exp_001", cfg)
+        exp = self.db.get_experiment("exp_001")
+        assert exp is not None
+        assert exp["name"] == "Test Exp"
+
+    def test_update_experiment_status(self):
+        from core.models import ExperimentConfig, ExperimentStatus
+        cfg = ExperimentConfig(name="status test")
+        self.db.save_experiment("exp_002", cfg)
+        self.db.update_experiment_status("exp_002", ExperimentStatus.COMPLETED)
+        exp = self.db.get_experiment("exp_002")
+        assert exp["status"] == "completed"
+
+    def test_save_and_get_variant(self):
+        from core.models import ExperimentConfig, make_variant
+        cfg = ExperimentConfig(name="v test")
+        self.db.save_experiment("exp_003", cfg)
+        v = make_variant("control", "Answer: {{task}}")
+        self.db.save_variant(v, "exp_003")
+        variants = self.db.get_variants("exp_003")
+        assert len(variants) == 1
+        assert variants[0].name == "control"
+        assert variants[0].template == "Answer: {{task}}"
+
+    def test_save_and_get_task(self):
+        from core.models import ExperimentConfig, make_task
+        cfg = ExperimentConfig(name="t test")
+        self.db.save_experiment("exp_004", cfg)
+        t = make_task("What is Python?", category="programming")
+        self.db.save_task(t, "exp_004")
+        tasks = self.db.get_tasks("exp_004")
+        assert len(tasks) == 1
+        assert tasks[0].input == "What is Python?"
+        assert tasks[0].category == "programming"
+
+    def test_save_and_get_run(self):
+        from core.models import ExperimentConfig, make_run, RunStatus
+        cfg = ExperimentConfig(name="run test")
+        self.db.save_experiment("exp_005", cfg)
+        r = make_run("exp_005", "var1", "task1", 0, "prompt text")
+        r.response = "response text"
+        r.status = RunStatus.COMPLETED
+        r.input_tokens = 100
+        r.output_tokens = 50
+        self.db.save_run(r)
+        runs = self.db.get_runs("exp_005")
+        assert len(runs) == 1
+        assert runs[0]["response"] == "response text"
+        assert runs[0]["input_tokens"] == 100
+
+    def test_save_and_get_evaluation(self):
+        from core.models import ExperimentConfig, make_evaluation, make_run, RunStatus
+        cfg = ExperimentConfig(name="eval test")
+        self.db.save_experiment("exp_006", cfg)
+        r = make_run("exp_006", "var1", "task1", 0, "prompt")
+        r.status = RunStatus.COMPLETED
+        self.db.save_run(r)
+        ev = make_evaluation(
+            r.id, "exp_006", "var1", "task1",
+            score=7.5, reasoning="good", criteria_scores={"accuracy": 8},
+            judge_model="haiku"
+        )
+        self.db.save_evaluation(ev)
+        evals = self.db.get_evaluations("exp_006")
+        assert len(evals) == 1
+        assert evals[0]["score"] == 7.5
+
+    def test_get_scores_by_variant(self):
+        from core.models import ExperimentConfig, make_evaluation, make_run, RunStatus
+        cfg = ExperimentConfig(name="scores test")
+        self.db.save_experiment("exp_007", cfg)
+        for i, (vid, score) in enumerate([("var_a", 8.0), ("var_a", 7.0), ("var_b", 6.0)]):
+            r = make_run("exp_007", vid, f"task{i}", 0, "prompt")
+            r.id = f"run{i}"; r.status = RunStatus.COMPLETED
+            self.db.save_run(r)
+            ev = make_evaluation(f"run{i}", "exp_007", vid, f"task{i}", score, "", {}, "haiku")
+            self.db.save_evaluation(ev)
+        scores = self.db.get_scores_by_variant("exp_007")
+        assert len(scores["var_a"]) == 2
+        assert 8.0 in scores["var_a"]
+        assert len(scores["var_b"]) == 1
+
+    def test_experiment_exists(self):
+        from core.models import ExperimentConfig
+        cfg = ExperimentConfig(name="exist test")
+        self.db.save_experiment("exp_008", cfg)
+        assert self.db.experiment_exists("exp_008")
+        assert not self.db.experiment_exists("nonexistent")
+
+    def test_delete_experiment_cascades(self):
+        from core.models import ExperimentConfig, make_variant, make_task, make_run
+        cfg = ExperimentConfig(name="delete test")
+        self.db.save_experiment("exp_009", cfg)
+        v = make_variant("v", "t {{task}}")
+        t = make_task("input")
+        self.db.save_variant(v, "exp_009")
+        self.db.save_task(t, "exp_009")
+        r = make_run("exp_009", v.id, t.id, 0, "prompt")
+        self.db.save_run(r)
+        self.db.delete_experiment("exp_009")
+        assert not self.db.experiment_exists("exp_009")
+        assert len(self.db.get_variants("exp_009")) == 0
+        assert len(self.db.get_tasks("exp_009")) == 0
+        assert len(self.db.get_runs("exp_009")) == 0
+
+    def test_list_experiments(self):
+        from core.models import ExperimentConfig
+        for i in range(3):
+            cfg = ExperimentConfig(name=f"Exp {i}")
+            self.db.save_experiment(f"exp_list_{i}", cfg)
+        experiments = self.db.list_experiments(limit=10)
+        ids = [e["id"] for e in experiments]
+        for i in range(3):
+            assert f"exp_list_{i}" in ids
+
+    def test_count_runs_by_status(self):
+        from core.models import ExperimentConfig, make_run, RunStatus
+        cfg = ExperimentConfig(name="count test")
+        self.db.save_experiment("exp_010", cfg)
+        for i, status in enumerate([RunStatus.COMPLETED, RunStatus.COMPLETED, RunStatus.FAILED]):
+            r = make_run("exp_010", "v", "t", i, "p")
+            r.status = status
+            self.db.save_run(r)
+        assert self.db.count_runs("exp_010", "completed") == 2
+        assert self.db.count_runs("exp_010", "failed") == 1
+        assert self.db.count_runs("exp_010") == 3
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 5. HARNESS INTEGRATION (no API)
+# ═════════════════════════════════════════════════════════════════════════════
+class TestHarnessSetup:
+    def setup_method(self):
+        self.tmpdb = tempfile.mktemp(suffix=".db")
+
+    def teardown_method(self):
+        if os.path.exists(self.tmpdb):
+            os.remove(self.tmpdb)
+
+    def test_create_harness(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("Test", db_path=self.tmpdb)
+        assert h.experiment_id.startswith("exp_")
+        assert h.config.name == "Test"
+
+    def test_add_variants_and_tasks(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("Chain Test", db_path=self.tmpdb)
+        h.add_variant("A", "Answer briefly: {{task}}")
+        h.add_variant("B", "Think step by step: {{task}}")
+        h.add_tasks(["Q1", "Q2", "Q3"])
+        assert len(h._variants) == 2
+        assert len(h._tasks) == 3
+
+    def test_chaining_returns_self(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("Chaining", db_path=self.tmpdb)
+        result = h.add_variant("A", "{{task}}").add_variant("B", "{{task}}")
+        assert result is h
+
+    def test_variants_persisted_to_db(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("DB Test", db_path=self.tmpdb)
+        h.add_variant("Control", "Answer: {{task}}")
+        variants = h.db.get_variants(h.experiment_id)
+        assert len(variants) == 1
+        assert variants[0].name == "Control"
+
+    def test_tasks_from_list(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("Tasks Test", db_path=self.tmpdb)
+        h.add_tasks(["What is X?", "Explain Y.", "Define Z."], category="technical")
+        tasks = h.db.get_tasks(h.experiment_id)
+        assert len(tasks) == 3
+        assert all(t.category == "technical" for t in tasks)
+
+    def test_tasks_from_json_file(self):
+        from core.harness import ABTestHarness
+        tmpfile = tempfile.mktemp(suffix=".json")
+        tasks_data = [
+            {"input": "Question A", "expected_output": "Answer A", "category": "test"},
+            {"input": "Question B"},
+        ]
+        with open(tmpfile, "w") as f:
+            json.dump(tasks_data, f)
+        try:
+            h = ABTestHarness.create("File Test", db_path=self.tmpdb)
+            h.add_tasks_from_file(tmpfile)
+            tasks = h.db.get_tasks(h.experiment_id)
+            assert len(tasks) == 2
+            assert any(t.expected_output == "Answer A" for t in tasks)
+        finally:
+            os.remove(tmpfile)
+
+    def test_run_requires_variants(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("No variants", db_path=self.tmpdb)
+        h.add_tasks(["task"])
+        with pytest.raises(ValueError, match="No variants"):
+            h.run()
+
+    def test_run_requires_tasks(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("No tasks", db_path=self.tmpdb)
+        h.add_variant("A", "{{task}}")
+        h.add_variant("B", "{{task}}")
+        with pytest.raises(ValueError, match="No tasks"):
+            h.run()
+
+    def test_run_requires_two_variants(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("One variant", db_path=self.tmpdb)
+        h.add_variant("A", "{{task}}")
+        h.add_tasks(["task"])
+        with pytest.raises(ValueError, match="at least 2"):
+            h.run()
+
+    def test_status_returns_counts(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("Status", db_path=self.tmpdb)
+        h.add_variant("A", "{{task}}")
+        h.add_variant("B", "{{task}}")
+        h.add_tasks(["q1", "q2"])
+        s = h.status()
+        assert s["total_planned"] == 12   # 2 variants × 2 tasks × 3 repeats
+        assert s["completed"] == 0
+
+    def test_experiment_config_stored(self):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("Config Test", repeats=5, db_path=self.tmpdb)
+        exp = h.db.get_experiment(h.experiment_id)
+        assert exp is not None
+        config_data = json.loads(exp["config_json"])
+        assert config_data["repeats_per_task"] == 5
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 6. ANALYSER (end-to-end with fake data)
+# ═════════════════════════════════════════════════════════════════════════════
+class TestAnalyser:
+    def setup_method(self):
+        self.tmpdb = tempfile.mktemp(suffix=".db")
+        from storage.database import Database
+        from analysis.stats import ExperimentAnalyser
+        from core.models import ExperimentConfig, make_variant, make_task, make_run, make_evaluation, RunStatus
+
+        self.db = Database(self.tmpdb)
+        self.analyser = ExperimentAnalyser(self.db)
+
+        # Set up a complete experiment with known scores
+        cfg = ExperimentConfig(name="analysis test")
+        self.db.save_experiment("exp_ana", cfg)
+
+        self.var_a = make_variant("VariantA", "{{task}}")
+        self.var_b = make_variant("VariantB", "{{task}}")
+        self.db.save_variant(self.var_a, "exp_ana")
+        self.db.save_variant(self.var_b, "exp_ana")
+
+        # Inject evaluations: A scores 8, B scores 6 consistently
+        for i in range(8):
+            t = make_task(f"task {i}")
+            self.db.save_task(t, "exp_ana")
+            for vid, score in [(self.var_a.id, 8.0), (self.var_b.id, 6.0)]:
+                r = make_run("exp_ana", vid, t.id, 0, "prompt")
+                r.status = RunStatus.COMPLETED
+                self.db.save_run(r)
+                ev = make_evaluation(r.id, "exp_ana", vid, t.id, score, "reason", {}, "haiku")
+                self.db.save_evaluation(ev)
+
+    def teardown_method(self):
+        if os.path.exists(self.tmpdb):
+            os.remove(self.tmpdb)
+
+    def test_compute_results_ranks_by_score(self):
+        results = self.analyser.compute_results("exp_ana", [self.var_a, self.var_b])
+        assert results[0].variant_name == "VariantA"
+        assert results[1].variant_name == "VariantB"
+
+    def test_mean_scores_correct(self):
+        results = self.analyser.compute_results("exp_ana", [self.var_a, self.var_b])
+        a = next(r for r in results if r.variant_id == self.var_a.id)
+        b = next(r for r in results if r.variant_id == self.var_b.id)
+        assert a.mean_score == pytest.approx(8.0, abs=0.01)
+        assert b.mean_score == pytest.approx(6.0, abs=0.01)
+
+    def test_winner_is_variant_a(self):
+        results = self.analyser.compute_results("exp_ana", [self.var_a, self.var_b])
+        winner, reason, analysis = self.analyser.determine_winner(results)
+        assert winner is not None
+        assert winner.variant_id == self.var_a.id
+
+    def test_win_rate_variant_a(self):
+        results = self.analyser.compute_results("exp_ana", [self.var_a, self.var_b])
+        a = next(r for r in results if r.variant_id == self.var_a.id)
+        assert a.win_rate == pytest.approx(1.0, abs=0.01)
+
+    def test_report_has_required_keys(self):
+        from core.models import WinReason
+        results = self.analyser.compute_results("exp_ana", [self.var_a, self.var_b])
+        winner, reason, analysis = self.analyser.determine_winner(results)
+        cfg = __import__("core.models", fromlist=["ExperimentConfig"]).ExperimentConfig(name="t")
+        report = self.analyser.build_report("exp_ana", [self.var_a, self.var_b],
+                                             results, winner, reason, analysis, cfg)
+        assert "experiment" in report
+        assert "winner" in report
+        assert "variants" in report
+        assert "cost_summary" in report
+
+    def test_inconclusive_with_few_samples(self):
+        from core.models import WinReason, VariantResult
+        # Create results with overlapping CIs
+        r1 = VariantResult("v1", "A", run_count=2, scores=[7, 8],
+                           mean_score=7.5, std_score=0.5, median_score=7.5,
+                           min_score=7, max_score=8, confidence_interval=(5, 10),
+                           win_rate=0.6, total_cost_usd=0, total_tokens=0,
+                           avg_latency_ms=0, failure_count=0,
+                           category_scores={}, criteria_means={})
+        r2 = VariantResult("v2", "B", run_count=2, scores=[6, 9],
+                           mean_score=7.0, std_score=1.5, median_score=7.0,
+                           min_score=6, max_score=9, confidence_interval=(4, 10),
+                           win_rate=0.4, total_cost_usd=0, total_tokens=0,
+                           avg_latency_ms=0, failure_count=0,
+                           category_scores={}, criteria_means={})
+        _, reason, _ = self.analyser.determine_winner([r1, r2], min_samples=5)
+        assert reason == WinReason.STATISTICAL_TIE
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v", "--tb=short"])

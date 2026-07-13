@@ -1,0 +1,77 @@
+{
+  "name": "Prompt Style Comparison",
+  "description": "Testing concise vs chain-of-thought prompting on general QA tasks",
+  "repeats": 3,
+  "judge_model": "claude-haiku-4-5-20251001",
+  "correct_bias": true,
+  "max_concurrent": 5,
+  "criteria": ["accuracy", "completeness", "clarity", "conciseness"],
+  "budget_usd": 2.0,
+
+  "variants": [
+    {
+      "name": "zero_shot",
+      "template": "{{task}}",
+      "model": "claude-haiku-4-5-20251001",
+      "temperature": 0.7,
+      "description": "Baseline: raw task with no instructions"
+    },
+    {
+      "name": "concise",
+      "template": "Answer in 2-3 sentences maximum. Be direct.\n\n{{task}}",
+      "model": "claude-haiku-4-5-20251001",
+      "temperature": 0.7,
+      "description": "Enforces brevity"
+    },
+    {
+      "name": "chain_of_thought",
+      "template": "Think step by step before answering. Show your reasoning, then give your final answer.\n\n{{task}}",
+      "model": "claude-haiku-4-5-20251001",
+      "temperature": 0.7,
+      "description": "Encourages explicit reasoning"
+    }
+  ],
+
+  "tasks": [
+    {
+      "input": "What is the difference between a list and a tuple in Python?",
+      "category": "programming"
+    },
+    {
+      "input": "Explain what happens during the TCP three-way handshake.",
+      "category": "networking"
+    },
+    {
+      "input": "What is the CAP theorem and why does it matter for distributed systems?",
+      "category": "systems"
+    },
+    {
+      "input": "What is the difference between supervised and unsupervised learning?",
+      "category": "ml"
+    },
+    {
+      "input": "Explain how a hash map works internally.",
+      "category": "data_structures"
+    },
+    {
+      "input": "What is memoisation and when should you use it?",
+      "category": "programming"
+    },
+    {
+      "input": "What is the difference between SQL and NoSQL databases?",
+      "category": "databases"
+    },
+    {
+      "input": "Explain the concept of eventual consistency.",
+      "category": "systems"
+    },
+    {
+      "input": "What is Big O notation and why does it matter?",
+      "category": "algorithms"
+    },
+    {
+      "input": "What is the difference between a process and a thread?",
+      "category": "os"
+    }
+  ]
+}

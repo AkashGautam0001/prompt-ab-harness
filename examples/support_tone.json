@@ -1,0 +1,49 @@
+{
+  "name": "Customer Support Tone Test",
+  "description": "Testing formal vs empathetic tone for customer support responses",
+  "repeats": 2,
+  "judge_model": "claude-haiku-4-5-20251001",
+  "correct_bias": true,
+  "max_concurrent": 3,
+  "criteria": ["helpfulness", "clarity", "empathy", "professionalism"],
+
+  "variants": [
+    {
+      "name": "formal",
+      "system_prompt": "You are a professional customer support agent. Be formal, precise, and solution-focused.",
+      "template": "Customer message: {{task}}\n\nProvide a customer support response.",
+      "model": "claude-haiku-4-5-20251001",
+      "temperature": 0.5
+    },
+    {
+      "name": "empathetic",
+      "system_prompt": "You are a warm, empathetic customer support agent. Acknowledge feelings first, then solve the problem.",
+      "template": "Customer message: {{task}}\n\nProvide a customer support response.",
+      "model": "claude-haiku-4-5-20251001",
+      "temperature": 0.7
+    }
+  ],
+
+  "tasks": [
+    {
+      "input": "My order hasn't arrived and it's been 3 weeks! I'm furious.",
+      "category": "shipping"
+    },
+    {
+      "input": "I was charged twice for the same item. Please fix this immediately.",
+      "category": "billing"
+    },
+    {
+      "input": "The product I received is broken and I want a refund.",
+      "category": "returns"
+    },
+    {
+      "input": "I can't log into my account and I have an urgent order to place.",
+      "category": "account"
+    },
+    {
+      "input": "Your website has been down for hours and I'm losing business because of it.",
+      "category": "technical"
+    }
+  ]
+}
