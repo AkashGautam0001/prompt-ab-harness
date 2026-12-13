@@ -1,4 +1,4 @@
-# prompt-ab-harness
+# Prompt A/B Harness
 
 A/B test prompt variants against each other. Every variant answers the same
 tasks, an LLM judge scores the answers, and the harness tells you whether one
