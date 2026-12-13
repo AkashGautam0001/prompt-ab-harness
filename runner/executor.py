@@ -131,6 +131,11 @@ class ExperimentExecutor:
             "judge_stats": judge.stats,
         }
 
+        failed_evals = judge.stats["evaluations_failed"]
+        if failed_evals:
+            logger.warning(f"[Executor] {failed_evals} evaluation(s) failed and are excluded "
+                           f"from the results; see the 'error' column of the evaluations table")
+
         self.db.update_experiment_status(experiment_id, ExperimentStatus.COMPLETED)
         logger.info(f"[Executor] Experiment complete: {summary}")
         return summary
@@ -265,12 +270,9 @@ class ExperimentExecutor:
         async def evaluate_one(run: Run):
             task = task_map[run.task_id]
             async with semaphore:
-                ev = await judge.score_run(run, task.input, task.expected_output)
-                self.db.save_evaluation(ev)
-                logger.debug(f"[Eval] {run.variant_id[:8]} task={run.task_id[:8]} "
-                             f"score={ev.score:.1f}")
+                await self._score_single(judge, run, task)
 
-        await asyncio.gather(*[evaluate_one(r) for r in runs], return_exceptions=True)
+        await self._gather_logging_errors([evaluate_one(r) for r in runs])
 
     async def _evaluate_with_bias_correction(
         self,
@@ -304,27 +306,50 @@ class ExperimentExecutor:
                 # One variant failed — score independently
                 for run in group.values():
                     async with semaphore:
-                        ev = await judge.score_run(run, task.input, task.expected_output)
-                        self.db.save_evaluation(ev)
+                        await self._score_single(judge, run, task)
                 return
 
             async with semaphore:
-                eval_a, eval_b = await judge.score_pair_with_bias_correction(
-                    run_a=run_a,
-                    run_b=run_b,
-                    task_input=task.input,
-                    expected_output=task.expected_output,
-                )
+                try:
+                    eval_a, eval_b = await judge.score_pair_with_bias_correction(
+                        run_a=run_a,
+                        run_b=run_b,
+                        task_input=task.input,
+                        expected_output=task.expected_output,
+                    )
+                except Exception as e:
+                    # Both runs lose their score: one round alone would reintroduce position bias.
+                    logger.error(f"[BiasEval] judge FAILED task={task_id[:8]} repeat={repeat}: {e}")
+                    eval_a = judge.failed_evaluation(run_a, e)
+                    eval_b = judge.failed_evaluation(run_b, e)
+                else:
+                    logger.debug(f"[BiasEval] task={task_id[:8]} repeat={repeat} "
+                                 f"A={eval_a.score:.1f} B={eval_b.score:.1f}")
                 self.db.save_evaluation(eval_a)
                 self.db.save_evaluation(eval_b)
-                logger.debug(f"[BiasEval] task={task_id[:8]} repeat={repeat} "
-                             f"A={eval_a.score:.1f} B={eval_b.score:.1f}")
 
-        tasks = [
+        await self._gather_logging_errors([
             evaluate_pair(task_id, repeat, group)
             for (task_id, repeat), group in run_groups.items()
-        ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        ])
+
+    async def _score_single(self, judge: LLMJudge, run: Run, task: Task):
+        """Score one run and save it; a judge failure is saved as a FAILED evaluation, never a made-up score."""
+        try:
+            ev = await judge.score_run(run, task.input, task.expected_output)
+        except Exception as e:
+            logger.error(f"[Eval] judge FAILED run={run.id}: {e}")
+            ev = judge.failed_evaluation(run, e)
+        else:
+            logger.debug(f"[Eval] {run.variant_id[:8]} task={run.task_id[:8]} score={ev.score:.1f}")
+        self.db.save_evaluation(ev)
+
+    @staticmethod
+    async def _gather_logging_errors(coros):
+        """Run coroutines concurrently; log anything that escaped instead of dropping it silently."""
+        for result in await asyncio.gather(*coros, return_exceptions=True):
+            if isinstance(result, BaseException):
+                logger.error(f"[Executor] evaluation step crashed: {result!r}")
 
     def _dict_to_run(self, d: dict) -> Run:
         """Convert a database row dict back to a Run object."""

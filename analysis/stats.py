@@ -393,5 +393,7 @@ class ExperimentAnalyser:
                                 (cost_summary.get("total_output", 0) or 0),
                 "avg_latency_ms": round(cost_summary.get("avg_latency", 0) or 0, 1),
                 "failed_runs": cost_summary.get("failed_count", 0) or 0,
+                # Judge failures: these runs have no score and are left out of every statistic.
+                "failed_evaluations": self.db.count_failed_evaluations(experiment_id),
             },
         }

@@ -18,6 +18,11 @@ class RunStatus(str, Enum):
     FAILED = "failed"
 
 
+class EvaluationStatus(str, Enum):
+    COMPLETED = "completed"   # the judge produced a real score
+    FAILED = "failed"         # judging failed; the score is meaningless and excluded from statistics
+
+
 class WinReason(str, Enum):
     HIGHER_SCORE = "higher_mean_score"
     BETTER_CONSISTENCY = "lower_variance"
@@ -144,6 +149,8 @@ class Evaluation:
     position_a_score: float = 0.0
     position_b_score: float = 0.0
     bias_corrected: bool = False
+    status: EvaluationStatus = EvaluationStatus.COMPLETED
+    error: str = ""
     created_at: float = field(default_factory=time.time)
 
     @property
@@ -165,6 +172,8 @@ class Evaluation:
             "criteria_scores": self.criteria_scores,
             "judge_model": self.judge_model,
             "bias_corrected": self.bias_corrected,
+            "status": self.status.value,
+            "error": self.error,
         }
 
 
@@ -278,6 +287,8 @@ def make_evaluation(
     reasoning,
     criteria_scores,
     judge_model,
+    status=EvaluationStatus.COMPLETED,
+    error="",
 ):
     return Evaluation(
         id=make_id("eval"),
@@ -289,4 +300,6 @@ def make_evaluation(
         reasoning=reasoning,
         criteria_scores=criteria_scores,
         judge_model=judge_model,
+        status=EvaluationStatus(status),
+        error=error,
     )

@@ -58,6 +58,7 @@ class Database:
                     position_a_score REAL DEFAULT 0, position_b_score REAL DEFAULT 0,
                     bias_corrected INTEGER DEFAULT 0, reasoning TEXT DEFAULT '',
                     criteria_json TEXT DEFAULT '{}', judge_model TEXT NOT NULL,
+                    status TEXT DEFAULT 'completed', error TEXT DEFAULT '',
                     created_at REAL NOT NULL, FOREIGN KEY (run_id) REFERENCES runs(id));
                 CREATE INDEX IF NOT EXISTS idx_runs_experiment ON runs(experiment_id);
                 CREATE INDEX IF NOT EXISTS idx_runs_variant ON runs(variant_id);
@@ -65,6 +66,18 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_evals_experiment ON evaluations(experiment_id);
                 CREATE INDEX IF NOT EXISTS idx_evals_variant ON evaluations(variant_id);
             """)
+            self._add_missing_columns(conn, "evaluations", {
+                "status": "TEXT DEFAULT 'completed'",
+                "error": "TEXT DEFAULT ''",
+            })
+
+    @staticmethod
+    def _add_missing_columns(conn, table, columns):
+        """Upgrade databases created before a column existed (CREATE TABLE IF NOT EXISTS won't)."""
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def save_experiment(self, exp_id, config, status=ExperimentStatus.PENDING):
         with self._conn() as conn:
@@ -147,17 +160,19 @@ class Database:
 
     def save_evaluation(self, ev):
         with self._conn() as conn:
-            conn.execute("INSERT OR REPLACE INTO evaluations (id,run_id,experiment_id,variant_id,task_id,score,position_a_score,position_b_score,bias_corrected,reasoning,criteria_json,judge_model,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            conn.execute("INSERT OR REPLACE INTO evaluations (id,run_id,experiment_id,variant_id,task_id,score,position_a_score,position_b_score,bias_corrected,reasoning,criteria_json,judge_model,status,error,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (ev.id, ev.run_id, ev.experiment_id, ev.variant_id, ev.task_id, ev.score,
                  ev.position_a_score, ev.position_b_score, 1 if ev.bias_corrected else 0,
-                 ev.reasoning, json.dumps(ev.criteria_scores), ev.judge_model, ev.created_at))
+                 ev.reasoning, json.dumps(ev.criteria_scores), ev.judge_model,
+                 ev.status.value, ev.error, ev.created_at))
 
-    def get_evaluations(self, experiment_id, variant_id=None):
+    def get_evaluations(self, experiment_id, variant_id=None, include_failed=False):
+        """Evaluations with a real score. Failed ones (judge error) only when include_failed=True."""
         with self._conn() as conn:
-            if variant_id:
-                rows = conn.execute("SELECT * FROM evaluations WHERE experiment_id=? AND variant_id=?", (experiment_id, variant_id)).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM evaluations WHERE experiment_id=?", (experiment_id,)).fetchall()
+            conditions = ["experiment_id = ?"]; params = [experiment_id]
+            if variant_id: conditions.append("variant_id = ?"); params.append(variant_id)
+            if not include_failed: conditions.append("status = 'completed'")
+            rows = conn.execute(f"SELECT * FROM evaluations WHERE {' AND '.join(conditions)}", params).fetchall()
             result = []
             for r in rows:
                 d = dict(r); d["criteria_scores"] = json.loads(d.pop("criteria_json","{}"))
@@ -188,7 +203,8 @@ class Database:
                 AVG(CASE WHEN e.bias_corrected AND e.position_a_score AND e.position_b_score
                 THEN (e.position_a_score+e.position_b_score)/2.0 ELSE e.score END) as mean_score
                 FROM evaluations e JOIN tasks t ON e.task_id=t.id
-                WHERE e.experiment_id=? GROUP BY e.variant_id, t.category""", (experiment_id,)).fetchall()
+                WHERE e.experiment_id=? AND e.status='completed'
+                GROUP BY e.variant_id, t.category""", (experiment_id,)).fetchall()
             result = {}
             for r in rows:
                 result.setdefault(r["variant_id"],{})[r["category"]] = round(r["mean_score"],3)
@@ -201,6 +217,11 @@ class Database:
                 SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed_count
                 FROM runs WHERE experiment_id=? AND status='completed'""", (experiment_id,)).fetchone()
             return dict(row) if row else {}
+
+    def count_failed_evaluations(self, experiment_id):
+        with self._conn() as conn:
+            return conn.execute("SELECT COUNT(*) FROM evaluations WHERE experiment_id=? AND status='failed'",
+                                (experiment_id,)).fetchone()[0]
 
     def experiment_exists(self, exp_id):
         with self._conn() as conn:

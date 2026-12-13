@@ -165,6 +165,13 @@ def print_experiment_report(results):
 
     # ── COST AND PERFORMANCE SUMMARY ─────────────────────────────────────────
     cost = results.raw_report.get("cost_summary", {})
+    failed_evals = cost.get("failed_evaluations", 0)
+    if failed_evals:
+        console.print(Panel(
+            f"[bold red]{failed_evals} evaluation(s) failed[/bold red] — the judge returned no usable "
+            f"score. Those runs are left out of every number above.",
+            border_style="red",
+        ))
     console.print(Panel(
         f"[dim]Total runs: {cost.get('total_runs', 0)} | "
         f"Total tokens: {cost.get('total_tokens', 0):,} | "
