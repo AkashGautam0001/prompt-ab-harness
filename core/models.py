@@ -97,6 +97,7 @@ class Run:
     output_tokens: int = 0
     latency_ms: float = 0.0
     error: str = ""
+    attempts: int = 0              # how many times the API was called for this run
     created_at: float = field(default_factory=time.time)
     completed_at: float = 0.0
 
@@ -125,6 +126,7 @@ class Run:
             "output_tokens": self.output_tokens,
             "latency_ms": self.latency_ms,
             "error": self.error,
+            "attempts": self.attempts,
             "created_at": self.created_at,
             "completed_at": self.completed_at,
         }
@@ -233,7 +235,14 @@ class ExperimentConfig:
         default_factory=lambda: ["accuracy", "completeness", "clarity", "conciseness"]
     )
     budget_usd: Optional[float] = None
-    task_timeout_seconds: float = 60.0
+    task_timeout_seconds: float = 60.0      # per API request (the SDK retries timeouts too)
+    max_api_retries: int = 2                # SDK retries per call: 429, 5xx, timeouts, connection errors
+    max_run_attempts: int = 3               # cap on re-running a failed run via resume(retry_failed=True)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExperimentConfig":
+        """Rebuild a stored config; keys from older or newer versions are ignored."""
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
     def to_dict(self):
         return {
@@ -246,6 +255,9 @@ class ExperimentConfig:
             "max_concurrent_runs": self.max_concurrent_runs,
             "scoring_criteria": self.scoring_criteria,
             "budget_usd": self.budget_usd,
+            "task_timeout_seconds": self.task_timeout_seconds,
+            "max_api_retries": self.max_api_retries,
+            "max_run_attempts": self.max_run_attempts,
         }
 
 

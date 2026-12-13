@@ -7,6 +7,7 @@ Commands:
   python -m cli.main show     --id exp_abc12345
   python -m cli.main export   --id exp_abc12345 --format json
   python -m cli.main delete   --id exp_abc12345
+  python -m cli.main resume   --id exp_abc12345 [--retry-failed] [--budget 5.0]
   python -m cli.main quick    --file tasks.txt
 """
 
@@ -72,6 +73,25 @@ def cmd_run(args):
     print()
 
     results = harness.run(show_progress=True)
+    results.print_report()
+
+    if args.output:
+        results.export_json(args.output)
+
+
+def cmd_resume(args):
+    """Continue a paused, interrupted or partly failed experiment."""
+    from core.harness import ABTestHarness
+
+    kwargs = {} if args.budget is None else {"budget_usd": args.budget}
+    try:
+        harness = ABTestHarness.load(args.id, db_path=args.db, **kwargs)
+    except ValueError as e:
+        print(e)
+        sys.exit(1)
+
+    print(f"\n▶ Resuming experiment: {harness.config.name} ({args.id})")
+    results = harness.resume(retry_failed=args.retry_failed, show_progress=True)
     results.print_report()
 
     if args.output:
@@ -244,6 +264,7 @@ Examples:
   python -m cli.main list
   python -m cli.main show --id exp_abc12345
   python -m cli.main export --id exp_abc12345 --format json
+  python -m cli.main resume --id exp_abc12345 --retry-failed --budget 5
   python -m cli.main quick
         """
     )
@@ -268,6 +289,14 @@ Examples:
     p_delete = subs.add_parser("delete", help="Delete an experiment")
     p_delete.add_argument("--id", required=True)
 
+    p_resume = subs.add_parser("resume", help="Continue a paused, interrupted or partly failed experiment")
+    p_resume.add_argument("--id", required=True, help="Experiment ID")
+    p_resume.add_argument("--retry-failed", action="store_true",
+                          help="Also re-run failed runs (up to the experiment's max_run_attempts)")
+    p_resume.add_argument("--budget", type=float,
+                          help="New total budget in USD for the whole experiment, including what is already spent")
+    p_resume.add_argument("--output", help="Path for JSON output report")
+
     p_quick = subs.add_parser("quick", help="Interactive quick setup")
 
     args = parser.parse_args()
@@ -275,6 +304,7 @@ Examples:
     cmds = {
         "run": cmd_run, "list": cmd_list, "show": cmd_show,
         "export": cmd_export, "delete": cmd_delete, "quick": cmd_quick,
+        "resume": cmd_resume,
     }
 
     if not args.command:

@@ -50,7 +50,7 @@ class Database:
                     prompt_rendered TEXT NOT NULL, response TEXT DEFAULT '',
                     status TEXT DEFAULT 'pending', input_tokens INTEGER DEFAULT 0,
                     output_tokens INTEGER DEFAULT 0, latency_ms REAL DEFAULT 0,
-                    error TEXT DEFAULT '', model TEXT DEFAULT '',
+                    error TEXT DEFAULT '', model TEXT DEFAULT '', attempts INTEGER DEFAULT 0,
                     created_at REAL NOT NULL, completed_at REAL DEFAULT 0,
                     FOREIGN KEY (experiment_id) REFERENCES experiments(id));
                 CREATE TABLE IF NOT EXISTS evaluations (
@@ -67,6 +67,9 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_evals_experiment ON evaluations(experiment_id);
                 CREATE INDEX IF NOT EXISTS idx_evals_variant ON evaluations(variant_id);
             """)
+            self._add_missing_columns(conn, "runs", {
+                "attempts": "INTEGER DEFAULT 0",
+            })
             self._add_missing_columns(conn, "experiments", {
                 "judge_cost_usd": "REAL DEFAULT 0",
             })
@@ -87,6 +90,11 @@ class Database:
         with self._conn() as conn:
             conn.execute("INSERT OR REPLACE INTO experiments (id,name,description,status,config_json,created_at) VALUES(?,?,?,?,?,?)",
                 (exp_id, config.name, config.description, status.value, json.dumps(config.to_dict()), time.time()))
+
+    def update_experiment_config(self, exp_id, config):
+        with self._conn() as conn:
+            conn.execute("UPDATE experiments SET config_json=? WHERE id=?",
+                         (json.dumps(config.to_dict()), exp_id))
 
     def update_experiment_status(self, exp_id, status, error=""):
         with self._conn() as conn:
@@ -146,11 +154,23 @@ class Database:
 
     def save_run(self, run):
         with self._conn() as conn:
-            conn.execute("INSERT OR REPLACE INTO runs (id,experiment_id,variant_id,task_id,repeat_index,prompt_rendered,response,status,input_tokens,output_tokens,latency_ms,error,model,created_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            conn.execute("INSERT OR REPLACE INTO runs (id,experiment_id,variant_id,task_id,repeat_index,prompt_rendered,response,status,input_tokens,output_tokens,latency_ms,error,model,attempts,created_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run.id, run.experiment_id, run.variant_id, run.task_id, run.repeat_index,
                  run.prompt_rendered, run.response, run.status.value, run.input_tokens,
-                 run.output_tokens, run.latency_ms, run.error, getattr(run,'model',''),
+                 run.output_tokens, run.latency_ms, run.error, run.model, run.attempts,
                  run.created_at, run.completed_at))
+
+    def reset_failed_runs(self, experiment_id, max_attempts):
+        """Put failed runs back to pending so the next execution retries them.
+        Runs already tried max_attempts times stay failed.
+        Returns (reset_count, left_failed_count)."""
+        with self._conn() as conn:
+            reset = conn.execute("""UPDATE runs SET status='pending', error=''
+                WHERE experiment_id=? AND status='failed' AND attempts < ?""",
+                (experiment_id, max_attempts)).rowcount
+            left = conn.execute("SELECT COUNT(*) FROM runs WHERE experiment_id=? AND status='failed'",
+                                (experiment_id,)).fetchone()[0]
+            return reset, left
 
     def get_runs(self, experiment_id, variant_id=None, status=None):
         with self._conn() as conn:
@@ -175,6 +195,14 @@ class Database:
                  ev.position_a_score, ev.position_b_score, 1 if ev.bias_corrected else 0,
                  ev.reasoning, json.dumps(ev.criteria_scores), ev.judge_model,
                  ev.status.value, ev.error, ev.created_at))
+
+    def delete_evaluations_for_runs(self, run_ids):
+        """Remove every evaluation of these runs, before judging them again."""
+        run_ids = list(run_ids)
+        with self._conn() as conn:
+            for i in range(0, len(run_ids), 500):   # stay under SQLite's variable limit
+                chunk = run_ids[i:i + 500]
+                conn.execute(f"DELETE FROM evaluations WHERE run_id IN ({','.join('?' * len(chunk))})", chunk)
 
     def get_evaluations(self, experiment_id, variant_id=None, include_failed=False):
         """Evaluations with a real score. Failed ones (judge error) only when include_failed=True."""

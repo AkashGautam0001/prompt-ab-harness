@@ -17,6 +17,10 @@ USAGE (the entire API):
   results = harness.run()
   results.print_report()
   results.export_json("results.json")
+
+CONTINUING A SAVED EXPERIMENT (budget reached, interrupted, failures fixed):
+  harness = ABTestHarness.load("exp_abc12345", budget_usd=5.0)
+  results = harness.resume(retry_failed=True)
 """
 
 import asyncio
@@ -128,21 +132,60 @@ class ABTestHarness:
         config: ExperimentConfig,
         db_path: str = "prompt_ab.db",
         api_key: Optional[str] = None,
+        _existing_id: Optional[str] = None,   # set by load(); don't pass it yourself
     ):
         self.config = config
-        self.experiment_id = make_id("exp")
+        self.experiment_id = _existing_id or make_id("exp")
         self._variants: list[Variant] = []
         self._tasks: list[Task] = []
 
         # Infrastructure
         self.db = Database(db_path)
         self._api_key = api_key
-        self._client = anthropic.AsyncAnthropic(api_key=api_key) if api_key else anthropic.AsyncAnthropic()
+        # The SDK retries 429, 5xx, timeouts and connection errors on its own.
+        client_kwargs = {"max_retries": config.max_api_retries}
+        if api_key:
+            client_kwargs["api_key"] = api_key
+        self._client = anthropic.AsyncAnthropic(**client_kwargs)
         self._analyser = ExperimentAnalyser(self.db)
 
-        # Persist the experiment record
-        self.db.save_experiment(self.experiment_id, config)
-        logger.info(f"[Harness] Created experiment {self.experiment_id}: {config.name}")
+        if _existing_id is None:
+            # Persist the experiment record
+            self.db.save_experiment(self.experiment_id, config)
+            logger.info(f"[Harness] Created experiment {self.experiment_id}: {config.name}")
+
+    _KEEP = object()   # sentinel: "leave the stored budget as it is"
+
+    @classmethod
+    def load(
+        cls,
+        experiment_id: str,
+        db_path: str = "prompt_ab.db",
+        api_key: Optional[str] = None,
+        budget_usd=_KEEP,
+    ) -> "ABTestHarness":
+        """
+        Reopen a saved experiment, with its config, variants and tasks, to
+        resume or re-analyse it. Pass budget_usd to change the budget (it is a
+        total for the whole experiment, including what was already spent;
+        None removes it). Variants and tasks cannot be changed: that would
+        make old and new runs incomparable — create a new experiment instead.
+        """
+        db = Database(db_path)
+        exp = db.get_experiment(experiment_id)
+        if not exp:
+            raise ValueError(f"Experiment not found: {experiment_id}")
+        config = ExperimentConfig.from_dict(json.loads(exp["config_json"]))
+        if budget_usd is not cls._KEEP:
+            config.budget_usd = budget_usd
+            db.update_experiment_config(experiment_id, config)
+
+        harness = cls(config=config, db_path=db_path, api_key=api_key, _existing_id=experiment_id)
+        harness._variants = db.get_variants(experiment_id)
+        harness._tasks = db.get_tasks(experiment_id)
+        logger.info(f"[Harness] Loaded experiment {experiment_id}: {config.name} "
+                    f"({len(harness._variants)} variants, {len(harness._tasks)} tasks, status={exp['status']})")
+        return harness
 
     @classmethod
     def create(
@@ -275,6 +318,25 @@ class ABTestHarness:
         return self
 
     # ── RUNNING ───────────────────────────────────────────────────────────────
+
+    def resume(self, retry_failed: bool = False, show_progress: bool = True) -> "ExperimentResults":
+        """
+        Continue a saved experiment: run what is still pending and judge every
+        run that has no real score. Nothing already done is paid for again.
+
+        retry_failed=True also re-runs failed runs (e.g. after fixing a bad
+        model name), each at most config.max_run_attempts times in total.
+        """
+        return asyncio.run(self.aresume(retry_failed=retry_failed, show_progress=show_progress))
+
+    async def aresume(self, retry_failed: bool = False, show_progress: bool = True) -> "ExperimentResults":
+        if retry_failed:
+            reset, left = await asyncio.to_thread(
+                self.db.reset_failed_runs, self.experiment_id, self.config.max_run_attempts)
+            logger.info(f"[Harness] Retrying {reset} failed run(s)"
+                        + (f"; {left} reached max_run_attempts={self.config.max_run_attempts} "
+                           f"and stay failed" if left else ""))
+        return await self.arun(show_progress=show_progress)
 
     def run(self, show_progress: bool = True) -> ExperimentResults:
         """

@@ -737,7 +737,12 @@ class _FakeMessages:
         is_judge = kwargs.get("system") == JUDGE_SYSTEM
         if is_judge and isinstance(self.judge_reply, Exception):
             raise self.judge_reply
-        content = [_text(self.judge_reply)] if is_judge else self.variant_content
+        if is_judge:
+            content = [_text(self.judge_reply)]
+        elif callable(self.variant_content):
+            content = self.variant_content(kwargs)
+        else:
+            content = self.variant_content
         return _NS(content=content, stop_reason="end_turn",
                    usage=_NS(input_tokens=10, output_tokens=5))
 
@@ -906,7 +911,7 @@ class TestCostAndStatusTracking:
         h.run(show_progress=False)
         runs = h.db.get_runs(h.experiment_id)
         assert all(r["model"] == "claude-haiku-4-5-20251001" for r in runs)
-        loaded = ExperimentExecutor._dict_to_run(None, runs[0])
+        loaded = ExperimentExecutor._dict_to_run(runs[0])
         assert loaded.model == "claude-haiku-4-5-20251001"
 
     def test_costs_are_reported(self, tmp_path):
@@ -983,6 +988,140 @@ class TestCostAndStatusTracking:
         db.save_experiment("x", ExperimentConfig(name="n"))
         db.update_experiment_status("x", ExperimentStatus.PAUSED, error="Budget reached")
         assert db.get_experiment("x")["error"] == "Budget reached"
+
+
+class TestResumeAndRetry:
+    _harness = TestEndToEndExecution._harness
+
+    @staticmethod
+    def _reload(h, fake, **kwargs):
+        """Reopen the experiment the way a new process would, with the same fake API."""
+        from core.harness import ABTestHarness
+        h2 = ABTestHarness.load(h.experiment_id, db_path=str(h.db.db_path), api_key="sk-test", **kwargs)
+        h2._client = _NS(messages=fake)
+        return h2
+
+    @staticmethod
+    def _assert_fully_judged(h, n_runs):
+        evals = h.db.get_evaluations(h.experiment_id)
+        assert len(evals) == n_runs
+        assert len({e["run_id"] for e in evals}) == n_runs        # exactly one score per run
+        assert h.db.count_failed_evaluations(h.experiment_id) == 0
+
+    def test_load_restores_experiment(self, tmp_path):
+        h, fake = self._harness(tmp_path, repeats=2)
+        h2 = self._reload(h, fake)
+        assert h2.experiment_id == h.experiment_id
+        assert h2.config.repeats_per_task == 2
+        assert [v.name for v in h2._variants] == ["v0", "v1"]
+        assert sorted(t.input for t in h2._tasks) == ["Q1", "Q2", "Q3"]
+        assert len(h2.db.list_experiments()) == 1          # no new experiment created
+
+    def test_load_unknown_id_raises(self, tmp_path):
+        from core.harness import ABTestHarness
+        with pytest.raises(ValueError):
+            ABTestHarness.load("exp_nope", db_path=str(tmp_path / "x.db"))
+
+    def test_resume_after_budget_pause_finishes_without_repeating_work(self, tmp_path):
+        from core.pricing import max_cost_usd
+        h, fake = self._harness(tmp_path, repeats=2)
+        h.config.budget_usd = max_cost_usd("claude-haiku-4-5", 20, 1024) * 2.5
+        h.run(show_progress=False)
+        assert h.db.get_experiment(h.experiment_id)["status"] == "paused"
+        calls_before = len(fake.calls)
+        done_before = h.db.count_runs(h.experiment_id, status="completed")
+
+        h2 = self._reload(h, fake, budget_usd=None)
+        results = h2.resume(show_progress=False)
+
+        n_runs = 2 * 3 * 2
+        assert h2.db.get_experiment(h2.experiment_id)["status"] == "completed"
+        assert h2.db.count_runs(h2.experiment_id) == n_runs                 # no duplicate runs
+        assert h2.db.count_runs(h2.experiment_id, status="completed") == n_runs
+        run_calls_now = [c for c in fake.calls[calls_before:] if "Style" in c["messages"][0]["content"]
+                         and c.get("system") is None]
+        assert len(run_calls_now) == n_runs - done_before                   # finished runs not paid again
+        self._assert_fully_judged(h2, n_runs)
+        assert results.raw_report["cost_summary"]["pending_runs"] == 0
+
+    def test_budget_covers_earlier_executions(self, tmp_path):
+        from core.pricing import max_cost_usd
+        budget = max_cost_usd("claude-haiku-4-5", 20, 1024) * 2.5
+        h, fake = self._harness(tmp_path, repeats=2)
+        h.config.budget_usd = budget
+        h.run(show_progress=False)
+        results = self._reload(h, fake).resume(show_progress=False)    # same budget kept
+        assert results.raw_report["cost_summary"]["total_cost_usd"] <= budget
+
+    def test_failed_runs_stay_failed_without_retry_flag(self, tmp_path):
+        h, fake = self._harness(tmp_path, repeats=1, variant_content=[])
+        h.run(show_progress=False)
+        fake.variant_content = [_text("fixed")]
+        self._reload(h, fake).resume(show_progress=False)
+        assert h.db.count_runs(h.experiment_id, status="failed") == 2 * 3
+
+    def test_retry_failed_reruns_them(self, tmp_path):
+        h, fake = self._harness(tmp_path, repeats=1, variant_content=[])
+        h.run(show_progress=False)
+        assert h.db.get_experiment(h.experiment_id)["status"] == "failed"
+        fake.variant_content = [_text("fixed")]
+        self._reload(h, fake).resume(retry_failed=True, show_progress=False)
+        runs = h.db.get_runs(h.experiment_id)
+        assert all(r["status"] == "completed" and r["attempts"] == 2 and r["error"] == "" for r in runs)
+        assert h.db.get_experiment(h.experiment_id)["status"] == "completed"
+        self._assert_fully_judged(h, 2 * 3)
+
+    def test_retry_respects_max_run_attempts(self, tmp_path):
+        h, fake = self._harness(tmp_path, repeats=1, variant_content=[])
+        h.run(show_progress=False)
+        h2 = self._reload(h, fake)
+        h2.config.max_run_attempts = 1
+        fake.variant_content = [_text("fixed")]
+        h2.resume(retry_failed=True, show_progress=False)
+        assert h.db.count_runs(h.experiment_id, status="failed") == 2 * 3
+
+    def test_failed_evaluations_are_rejudged(self, tmp_path):
+        h, fake = self._harness(tmp_path, repeats=1, judge_reply=RuntimeError("judge down"))
+        h.run(show_progress=False)
+        assert h.db.count_failed_evaluations(h.experiment_id) == 2 * 3
+        fake.judge_reply = _JUDGE_REPLY
+        self._reload(h, fake).resume(show_progress=False)
+        self._assert_fully_judged(h, 2 * 3)
+        assert h.db.get_experiment(h.experiment_id)["status"] == "completed"
+
+    def test_runs_scored_alone_are_rejudged_as_pairs(self, tmp_path):
+        # First pass: variant 1 fails, so variant 0's runs are scored on their own.
+        def only_v0(kwargs):
+            return [] if kwargs["messages"][0]["content"].startswith("Style 1") else [_text("ok")]
+        h, fake = self._harness(tmp_path, repeats=1, variant_content=only_v0)
+        h.run(show_progress=False)
+        assert not any(e["bias_corrected"] for e in h.db.get_evaluations(h.experiment_id))
+        # Retry: now both variants answer; every task must end up scored as a pair.
+        fake.variant_content = [_text("ok")]
+        self._reload(h, fake).resume(retry_failed=True, show_progress=False)
+        evals = h.db.get_evaluations(h.experiment_id)
+        self._assert_fully_judged(h, 2 * 3)
+        assert all(e["bias_corrected"] for e in evals)
+
+    def test_completed_experiment_resume_makes_no_calls(self, tmp_path):
+        h, fake = self._harness(tmp_path, repeats=1)
+        h.run(show_progress=False)
+        n = len(fake.calls)
+        self._reload(h, fake).resume(show_progress=False)
+        assert len(fake.calls) == n
+
+    def test_timeout_and_sdk_retries_are_configured(self, tmp_path):
+        from core.harness import ABTestHarness
+        from core.models import ExperimentConfig
+        db_path = str(tmp_path / "t.db")
+        h = ABTestHarness(ExperimentConfig(name="T", max_api_retries=4), db_path=db_path, api_key="sk-test")
+        assert h._client.max_retries == 4
+        reloaded = ABTestHarness.load(h.experiment_id, db_path=db_path, api_key="sk-test")
+        assert reloaded._client.max_retries == 4          # the setting is stored with the experiment
+        h2, fake = self._harness(tmp_path, repeats=1)
+        h2.run(show_progress=False)
+        run_calls = [c for c in fake.calls if c.get("system") is None]
+        assert all(c["timeout"] == h2.config.task_timeout_seconds for c in run_calls)
 
 
 class TestResponseText:
