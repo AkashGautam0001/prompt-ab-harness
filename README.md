@@ -127,6 +127,102 @@ are tested, so treat the order of the rest as indicative.
 them on every model, so all calls use the default sampling. `add_variant(temperature=...)`
 is still accepted for compatibility, but ignored with a warning.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph entry["Entry points"]
+        cli["prompt-ab CLI<br/>cli/main.py"]
+        api["ABTestHarness<br/>core/harness.py"]
+    end
+
+    subgraph engine["Execution"]
+        exec["ExperimentExecutor<br/>runner/executor.py"]
+        judge["LLMJudge<br/>judge/llm_judge.py"]
+        budget["CostTracker<br/>runner/budget.py"]
+        pricing["Price table<br/>core/pricing.py"]
+    end
+
+    subgraph results["Results"]
+        stats["ExperimentAnalyser<br/>analysis/stats.py"]
+        report["Terminal report, JSON, CSV<br/>cli/display.py"]
+    end
+
+    claude{{"Anthropic Messages API"}}
+    db[("SQLite database<br/>storage/database.py")]
+
+    cli --> api
+    api -->|"saves experiment, variants, tasks"| db
+    api -->|"run / resume"| exec
+    exec -->|"variant prompts"| claude
+    exec -->|"completed runs to score"| judge
+    judge -->|"judge prompts"| claude
+    exec -.->|"reserve, then settle cost"| budget
+    judge -.->|"reserve, then settle cost"| budget
+    budget -.-> pricing
+    exec <-->|"runs, evaluations, status"| db
+    api -->|"analyse"| stats
+    stats -->|"reads scores"| db
+    stats --> report
+```
+
+`core/models.py` holds the data classes (Variant, Task, Run, Evaluation, ExperimentConfig)
+that every component passes around.
+
+### How one experiment runs
+
+1. **Set up.** `create()`, `add_variant()` and `add_tasks()` save the experiment to SQLite
+   straight away, so nothing lives only in memory.
+2. **Plan.** The executor creates one *pending* run per variant × task × repeat. On resume
+   it only creates the runs that are missing, and picks up the ones still pending.
+3. **Generate.** Each pending run reserves its worst-case cost, calls the API (the SDK retries
+   rate limits, server errors and timeouts) and saves the answer as *completed* or *failed*.
+   A run the budget can't cover is not called and stays *pending*.
+4. **Judge.** Every completed run without a real score is judged. With two variants, both
+   answers to a task are judged together, twice, with their order swapped; otherwise each
+   answer is judged alone. A judge failure is saved as a *failed* evaluation, never as a score.
+5. **Close.** The experiment is marked *completed*, *paused* (budget reached or interrupted)
+   or *failed*, with the reason.
+6. **Analyse.** Scores are averaged per task, the top two variants are compared task by task,
+   and the report is built from what is in the database. `show` and `export` redo this step
+   at any time without calling the API.
+
+### What is stored
+
+```mermaid
+erDiagram
+    EXPERIMENTS ||--o{ VARIANTS : "has"
+    EXPERIMENTS ||--o{ TASKS : "has"
+    EXPERIMENTS ||--o{ RUNS : "has"
+    VARIANTS ||--o{ RUNS : "answers with"
+    TASKS ||--o{ RUNS : "answered in"
+    RUNS ||--o{ EVALUATIONS : "scored by"
+
+    EXPERIMENTS {
+        text id PK
+        text status "pending, running, paused, completed, failed"
+        text config_json
+        real judge_cost_usd
+    }
+    RUNS {
+        text id PK
+        int repeat_index
+        text status "pending, completed, failed"
+        text response
+        int input_tokens
+        int output_tokens
+        int attempts
+    }
+    EVALUATIONS {
+        text id PK
+        text run_id FK
+        real score
+        int bias_corrected
+        text status "completed, failed"
+        text error
+    }
+```
+
 ## Development
 
 ```bash
