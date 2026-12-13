@@ -1,4 +1,5 @@
 import uuid, time
+from core import pricing
 from dataclasses import dataclass, field
 from typing import Optional
 from enum import Enum
@@ -89,6 +90,7 @@ class Run:
     task_id: str
     repeat_index: int
     prompt_rendered: str
+    model: str = ""
     response: str = ""
     status: RunStatus = RunStatus.PENDING
     input_tokens: int = 0
@@ -104,17 +106,9 @@ class Run:
 
     @property
     def cost_usd(self):
-        rates = {
-            "claude-haiku-4-5-20251001": {"in": 0.80, "out": 4.00},
-            "claude-sonnet-4-6": {"in": 3.00, "out": 15.00},
-            "claude-opus-4-6": {"in": 15.00, "out": 75.00},
-        }
-        model = getattr(self, "model", "claude-haiku-4-5-20251001")
-        r = rates.get(model, {"in": 3.0, "out": 15.0})
-        return round(
-            (self.input_tokens / 1e6) * r["in"] + (self.output_tokens / 1e6) * r["out"],
-            8,
-        )
+        if not self.input_tokens and not self.output_tokens:
+            return 0.0
+        return pricing.cost_usd(self.model, self.input_tokens, self.output_tokens)
 
     def to_dict(self):
         return {
@@ -124,6 +118,7 @@ class Run:
             "task_id": self.task_id,
             "repeat_index": self.repeat_index,
             "prompt_rendered": self.prompt_rendered,
+            "model": self.model,
             "response": self.response,
             "status": self.status.value,
             "input_tokens": self.input_tokens,
@@ -267,7 +262,7 @@ def make_task(input_text, **kw):
     return Task(id=make_id("task"), input=input_text, **kw)
 
 
-def make_run(experiment_id, variant_id, task_id, repeat_index, prompt_rendered):
+def make_run(experiment_id, variant_id, task_id, repeat_index, prompt_rendered, model=""):
     return Run(
         id=make_id("run"),
         experiment_id=experiment_id,
@@ -275,6 +270,7 @@ def make_run(experiment_id, variant_id, task_id, repeat_index, prompt_rendered):
         task_id=task_id,
         repeat_index=repeat_index,
         prompt_rendered=prompt_rendered,
+        model=model,
     )
 
 

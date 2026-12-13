@@ -31,7 +31,8 @@ class Database:
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT DEFAULT '',
                     status TEXT DEFAULT 'pending', config_json TEXT NOT NULL,
                     created_at REAL NOT NULL, started_at REAL DEFAULT 0,
-                    completed_at REAL DEFAULT 0, error TEXT DEFAULT '');
+                    completed_at REAL DEFAULT 0, error TEXT DEFAULT '',
+                    judge_cost_usd REAL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS variants (
                     id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, name TEXT NOT NULL,
                     template TEXT NOT NULL, system_prompt TEXT DEFAULT '', description TEXT DEFAULT '',
@@ -66,6 +67,9 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_evals_experiment ON evaluations(experiment_id);
                 CREATE INDEX IF NOT EXISTS idx_evals_variant ON evaluations(variant_id);
             """)
+            self._add_missing_columns(conn, "experiments", {
+                "judge_cost_usd": "REAL DEFAULT 0",
+            })
             self._add_missing_columns(conn, "evaluations", {
                 "status": "TEXT DEFAULT 'completed'",
                 "error": "TEXT DEFAULT ''",
@@ -91,8 +95,14 @@ class Database:
                 conn.execute("UPDATE experiments SET status=?,started_at=? WHERE id=?", (status.value, now, exp_id))
             elif status in (ExperimentStatus.COMPLETED, ExperimentStatus.FAILED):
                 conn.execute("UPDATE experiments SET status=?,completed_at=?,error=? WHERE id=?", (status.value, now, error, exp_id))
-            else:
-                conn.execute("UPDATE experiments SET status=? WHERE id=?", (status.value, exp_id))
+            else:  # PENDING, PAUSED: keep the reason (e.g. budget reached)
+                conn.execute("UPDATE experiments SET status=?,error=? WHERE id=?", (status.value, error, exp_id))
+
+    def add_judge_cost(self, exp_id, amount_usd):
+        """Judge spend is per experiment, not per run; it accumulates across resumed executions."""
+        with self._conn() as conn:
+            conn.execute("UPDATE experiments SET judge_cost_usd = COALESCE(judge_cost_usd, 0) + ? WHERE id=?",
+                         (amount_usd, exp_id))
 
     def get_experiment(self, exp_id):
         with self._conn() as conn:
@@ -212,10 +222,15 @@ class Database:
 
     def get_experiment_cost_summary(self, experiment_id):
         with self._conn() as conn:
-            row = conn.execute("""SELECT COUNT(*) as run_count, SUM(input_tokens) as total_input,
-                SUM(output_tokens) as total_output, AVG(latency_ms) as avg_latency,
-                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed_count
-                FROM runs WHERE experiment_id=? AND status='completed'""", (experiment_id,)).fetchone()
+            # No status filter in WHERE: failed runs must be counted too (they were always 0 before).
+            row = conn.execute("""SELECT
+                SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) as run_count,
+                SUM(CASE WHEN status='completed' THEN input_tokens ELSE 0 END) as total_input,
+                SUM(CASE WHEN status='completed' THEN output_tokens ELSE 0 END) as total_output,
+                AVG(CASE WHEN status='completed' THEN latency_ms END) as avg_latency,
+                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed_count,
+                SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending_count
+                FROM runs WHERE experiment_id=?""", (experiment_id,)).fetchone()
             return dict(row) if row else {}
 
     def count_failed_evaluations(self, experiment_id):

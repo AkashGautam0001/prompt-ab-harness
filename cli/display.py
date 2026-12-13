@@ -53,6 +53,17 @@ def print_experiment_report(results):
     console.rule(f"[bold cyan]📊 A/B Test Report: {results.experiment_name}[/bold cyan]")
     console.print(f"[dim]Experiment ID: {results.experiment_id}[/dim]\n")
 
+    # ── STATUS WARNING ───────────────────────────────────────────────────────
+    exp_info = results.raw_report.get("experiment", {})
+    status = exp_info.get("status", "")
+    if status and status != "completed":
+        color = "red" if status == "failed" else "yellow"
+        console.print(Panel(
+            f"[bold {color}]Experiment {status.upper()}[/bold {color}]\n"
+            f"{exp_info.get('status_reason', '')}",
+            border_style=color,
+        ))
+
     # ── WINNER PANEL ─────────────────────────────────────────────────────────
     if results.winner:
         if results.is_conclusive():
@@ -88,6 +99,7 @@ def print_experiment_report(results):
     table.add_column("Win Rate",   justify="center")
     table.add_column("Runs",       justify="center")
     table.add_column("Tokens",     justify="right")
+    table.add_column("Cost",       justify="right")
 
     for i, r in enumerate(results.variant_results):
         is_winner = results.winner and r.variant_id == results.winner.variant_id
@@ -106,6 +118,7 @@ def print_experiment_report(results):
             f"[cyan]{r.win_rate:.0%}[/cyan]",
             f"[dim]{r.run_count}[/dim]",
             f"[dim]{r.total_tokens:,}[/dim]",
+            f"[dim]${r.total_cost_usd:.4f}[/dim]",
         )
 
     console.print(table)
@@ -176,7 +189,10 @@ def print_experiment_report(results):
         f"[dim]Total runs: {cost.get('total_runs', 0)} | "
         f"Total tokens: {cost.get('total_tokens', 0):,} | "
         f"Failed runs: {cost.get('failed_runs', 0)} | "
-        f"Avg latency: {cost.get('avg_latency_ms', 0):.0f}ms[/dim]",
+        f"Pending runs: {cost.get('pending_runs', 0)} | "
+        f"Avg latency: {cost.get('avg_latency_ms', 0):.0f}ms\n"
+        f"Cost: ${cost.get('total_cost_usd', 0):.4f} "
+        f"(runs ${cost.get('run_cost_usd', 0):.4f} + judge ${cost.get('judge_cost_usd', 0):.4f})[/dim]",
         title="[dim]Experiment Stats[/dim]",
         border_style="dim",
     ))

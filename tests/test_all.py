@@ -69,13 +69,22 @@ class TestRun:
         r.input_tokens, r.output_tokens = 100, 50
         assert r.total_tokens == 150
 
-    def test_cost_is_positive_for_known_model(self):
+    def test_cost_uses_the_runs_model(self):
         from core.models import make_run
-        r = make_run("e", "v", "t", 0, "p")
+        r = make_run("e", "v", "t", 0, "p", model="claude-haiku-4-5-20251001")
         r.input_tokens, r.output_tokens = 1000, 500
-        setattr(r, 'model', 'claude-haiku-4-5-20251001')
-        # cost should be non-negative
-        assert r.cost_usd >= 0
+        # Haiku 4.5: $1 in / $5 out per million tokens
+        assert r.cost_usd == pytest.approx(1000 / 1e6 * 1 + 500 / 1e6 * 5)
+
+    def test_model_is_a_real_field(self):
+        from core.models import make_run
+        r = make_run("e", "v", "t", 0, "p", model="claude-opus-4-6")
+        assert r.model == "claude-opus-4-6"
+        assert r.to_dict()["model"] == "claude-opus-4-6"
+
+    def test_cost_is_zero_without_tokens(self):
+        from core.models import make_run
+        assert make_run("e", "v", "t", 0, "p", model="nope").cost_usd == 0.0
 
     def test_status_defaults_to_pending(self):
         from core.models import make_run, RunStatus
@@ -721,8 +730,10 @@ class _FakeMessages:
                                 else variant_content)
 
     async def create(self, **kwargs):
+        import asyncio
         from judge.llm_judge import JUDGE_SYSTEM
         self.calls.append(kwargs)
+        await asyncio.sleep(0)   # yield like a real network call, so calls overlap
         is_judge = kwargs.get("system") == JUDGE_SYSTEM
         if is_judge and isinstance(self.judge_reply, Exception):
             raise self.judge_reply
@@ -798,6 +809,9 @@ class TestJudgeFailures:
         assert all(e["status"] == "failed" and "judge down" in e["error"] for e in failed)
         assert all(r.run_count == 0 and r.mean_score == 0 for r in results.variant_results)
         assert results.raw_report["cost_summary"]["failed_evaluations"] == 2 * 3
+        exp = h.db.get_experiment(h.experiment_id)
+        assert exp["status"] == "failed"
+        assert "judge produced no scores" in exp["error"]
 
     def test_judge_error_on_independent_path(self, tmp_path):
         h, _, results = self._run(tmp_path, RuntimeError("judge down"), n_variants=3)
@@ -831,6 +845,144 @@ class TestJudgeFailures:
         db = Database(path)
         evals = db.get_evaluations("x")
         assert len(evals) == 1 and evals[0]["status"] == "completed"
+
+
+class TestPricing:
+    def test_dated_snapshot_uses_alias_price(self):
+        from core.pricing import cost_usd
+        assert cost_usd("claude-haiku-4-5-20251001", 1_000_000, 1_000_000) == pytest.approx(1 + 5)
+
+    def test_opus_4_6_price(self):
+        from core.pricing import cost_usd
+        assert cost_usd("claude-opus-4-6", 1_000_000, 1_000_000) == pytest.approx(5 + 25)
+
+    def test_unknown_model_billed_at_highest_rate(self, caplog):
+        from core.pricing import cost_usd, MODEL_PRICES
+        highest = max(p.output_per_mtok for p in MODEL_PRICES.values())
+        with caplog.at_level("WARNING"):
+            assert cost_usd("claude-made-up-9", 0, 1_000_000) == pytest.approx(highest)
+        assert "claude-made-up-9" in caplog.text
+
+    def test_long_context_tier(self):
+        from core.pricing import cost_usd
+        assert cost_usd("claude-haiku-5-5", 100_000, 0) == pytest.approx(0.10 * 0.1)
+        assert cost_usd("claude-haiku-5-5", 200_000, 0) == pytest.approx(0.50 * 0.2)
+
+
+class TestCostTracker:
+    def test_no_budget_never_refuses(self):
+        from runner.budget import CostTracker
+        t = CostTracker(None)
+        for _ in range(100):
+            t.reserve("claude-opus-4-6", 10_000, 100_000)
+
+    def test_in_flight_reservations_count_against_budget(self):
+        from runner.budget import CostTracker, BudgetExceededError
+        from core.pricing import max_cost_usd
+        worst = max_cost_usd("claude-haiku-4-5", 100, 1000)
+        t = CostTracker(worst * 2.5)
+        t.reserve("claude-haiku-4-5", 100, 1000)
+        t.reserve("claude-haiku-4-5", 100, 1000)     # two in flight, nothing spent yet
+        with pytest.raises(BudgetExceededError):
+            t.reserve("claude-haiku-4-5", 100, 1000)  # the old check (spent >= budget) would allow this
+
+    def test_settle_replaces_reservation_with_actual(self):
+        from runner.budget import CostTracker
+        t = CostTracker(1.0)
+        r = t.reserve("claude-haiku-4-5", 100, 1000)
+        t.settle(r, 0.001)
+        assert t.reserved_usd == pytest.approx(0)
+        assert t.spent_usd == pytest.approx(0.001)
+
+
+class TestCostAndStatusTracking:
+    _harness = TestEndToEndExecution._harness
+    # fake usage: 10 input + 5 output tokens per call; default model Haiku 4.5 ($1/$5)
+    PER_CALL = 10 / 1e6 * 1 + 5 / 1e6 * 5
+
+    def test_model_saved_and_loaded(self, tmp_path):
+        from runner.executor import ExperimentExecutor
+        h, _ = self._harness(tmp_path, repeats=1)
+        h.run(show_progress=False)
+        runs = h.db.get_runs(h.experiment_id)
+        assert all(r["model"] == "claude-haiku-4-5-20251001" for r in runs)
+        loaded = ExperimentExecutor._dict_to_run(None, runs[0])
+        assert loaded.model == "claude-haiku-4-5-20251001"
+
+    def test_costs_are_reported(self, tmp_path):
+        h, _ = self._harness(tmp_path, repeats=2)
+        results = h.run(show_progress=False)
+        runs_per_variant = 3 * 2
+        for r in results.variant_results:
+            assert r.total_cost_usd == pytest.approx(runs_per_variant * self.PER_CALL)
+        cost = results.raw_report["cost_summary"]
+        judge_calls = 3 * 2 * 2          # one pair per task × repeat, two rounds each
+        assert cost["run_cost_usd"] == pytest.approx(2 * runs_per_variant * self.PER_CALL)
+        assert cost["judge_cost_usd"] == pytest.approx(judge_calls * self.PER_CALL)
+        assert cost["total_cost_usd"] == pytest.approx(cost["run_cost_usd"] + cost["judge_cost_usd"])
+
+    def test_completed_status(self, tmp_path):
+        h, _ = self._harness(tmp_path, repeats=1)
+        results = h.run(show_progress=False)
+        exp = h.db.get_experiment(h.experiment_id)
+        assert exp["status"] == "completed" and exp["error"] == ""
+        assert results.raw_report["cost_summary"]["pending_runs"] == 0
+
+    def test_failed_runs_are_counted_and_status_failed(self, tmp_path):
+        h, _ = self._harness(tmp_path, repeats=1, variant_content=[])
+        results = h.run(show_progress=False)
+        cost = results.raw_report["cost_summary"]
+        assert cost["failed_runs"] == 2 * 3          # was always 0 before
+        assert cost["run_cost_usd"] > 0              # the API still billed those calls
+        exp = h.db.get_experiment(h.experiment_id)
+        assert exp["status"] == "failed" and "No run completed" in exp["error"]
+
+    def test_crash_marks_experiment_failed(self, tmp_path, monkeypatch):
+        from runner.executor import ExperimentExecutor
+        async def boom(*a, **k):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(ExperimentExecutor, "_evaluate_with_bias_correction", boom)
+        h, _ = self._harness(tmp_path, repeats=1)
+        with pytest.raises(RuntimeError):
+            h.run(show_progress=False)
+        exp = h.db.get_experiment(h.experiment_id)
+        assert exp["status"] == "failed" and "disk full" in exp["error"]
+
+    def test_budget_is_never_exceeded(self, tmp_path):
+        from core.pricing import max_cost_usd
+        h, fake = self._harness(tmp_path, repeats=2)
+        # room for about two runs' worst case at a time
+        h.config.budget_usd = max_cost_usd("claude-haiku-4-5", 20, 1024) * 2.5
+        results = h.run(show_progress=False)
+        cost = results.raw_report["cost_summary"]
+        assert cost["total_cost_usd"] <= h.config.budget_usd
+        assert cost["pending_runs"] > 0               # skipped runs stay pending, not lost
+        exp = h.db.get_experiment(h.experiment_id)
+        assert exp["status"] == "paused" and "Budget" in exp["error"]
+
+    def test_old_database_gets_judge_cost_column(self, tmp_path):
+        import sqlite3
+        from storage.database import Database
+        path = str(tmp_path / "old.db")
+        conn = sqlite3.connect(path)
+        conn.execute("""CREATE TABLE experiments (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+            description TEXT DEFAULT '', status TEXT DEFAULT 'pending', config_json TEXT NOT NULL,
+            created_at REAL NOT NULL, started_at REAL DEFAULT 0, completed_at REAL DEFAULT 0,
+            error TEXT DEFAULT '')""")
+        conn.execute("INSERT INTO experiments (id,name,config_json,created_at) VALUES ('x','n','{}',0)")
+        conn.commit(); conn.close()
+        db = Database(path)
+        db.add_judge_cost("x", 0.25)
+        db.add_judge_cost("x", 0.25)
+        assert db.get_experiment("x")["judge_cost_usd"] == pytest.approx(0.5)
+
+    def test_paused_status_keeps_reason(self, tmp_path):
+        from storage.database import Database
+        from core.models import ExperimentConfig, ExperimentStatus
+        db = Database(str(tmp_path / "s.db"))
+        db.save_experiment("x", ExperimentConfig(name="n"))
+        db.update_experiment_status("x", ExperimentStatus.PAUSED, error="Budget reached")
+        assert db.get_experiment("x")["error"] == "Budget reached"
 
 
 class TestResponseText:

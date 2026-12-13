@@ -2,6 +2,7 @@ import re, logging, html
 from typing import Optional
 import anthropic
 from core.models import Run, Evaluation, ExperimentConfig, make_evaluation
+from core import pricing
 
 logger = logging.getLogger(__name__)
 
@@ -9,6 +10,7 @@ logger = logging.getLogger(__name__)
 # API errors are not retried here: the Anthropic SDK already retries
 # rate limits, 5xx and connection errors (max_retries, default 2).
 JUDGE_PARSE_ATTEMPTS = 3
+JUDGE_MAX_TOKENS = 1500
 
 JUDGE_SYSTEM = """You are an expert, impartial evaluator of AI responses.
 Score responses on given criteria. Think step-by-step before scoring.
@@ -157,8 +159,12 @@ def _average_shared(x: dict, y: dict, keys) -> dict:
 
 
 class LLMJudge:
-    def __init__(self, client: anthropic.AsyncAnthropic, config: ExperimentConfig):
+    def __init__(self, client: anthropic.AsyncAnthropic, config: ExperimentConfig, cost_tracker=None):
+        """cost_tracker: a runner.budget.CostTracker shared with the runs, so judge
+        calls count against the same budget. None means no budget for the judge."""
         self.client = client; self.config = config
+        self.cost_tracker = cost_tracker
+        self.cost_usd = 0.0
         self._eval_count = 0; self._bias_corrections = 0; self._failed_count = 0
 
     async def score_run(self, run: Run, task_input: str, expected_output=None) -> Evaluation:
@@ -217,11 +223,21 @@ class LLMJudge:
         raise JudgeError(f"No usable verdict after {JUDGE_PARSE_ATTEMPTS} attempts: {last_error}")
 
     async def _call_judge(self, prompt) -> str:
-        resp = await self.client.messages.create(
-            model=self.config.judge_model, max_tokens=1500,
-            temperature=self.config.judge_temperature,
-            system=JUDGE_SYSTEM,
-            messages=[{"role":"user","content":prompt}])
+        model = self.config.judge_model
+        reservation = (self.cost_tracker.reserve(model, len(JUDGE_SYSTEM) + len(prompt), JUDGE_MAX_TOKENS)
+                       if self.cost_tracker else 0.0)   # raises BudgetExceededError before spending
+        cost = 0.0
+        try:
+            resp = await self.client.messages.create(
+                model=model, max_tokens=JUDGE_MAX_TOKENS,
+                temperature=self.config.judge_temperature,
+                system=JUDGE_SYSTEM,
+                messages=[{"role":"user","content":prompt}])
+            cost = pricing.cost_usd(model, resp.usage.input_tokens, resp.usage.output_tokens)
+        finally:
+            self.cost_usd += cost
+            if self.cost_tracker:
+                self.cost_tracker.settle(reservation, cost)
         try:
             return response_text(resp)
         except ValueError as e:
@@ -236,4 +252,5 @@ class LLMJudge:
     def stats(self):
         return {"evaluations_made": self._eval_count,
                 "bias_corrections": self._bias_corrections,
-                "evaluations_failed": self._failed_count}
+                "evaluations_failed": self._failed_count,
+                "cost_usd": round(self.cost_usd, 6)}

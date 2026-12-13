@@ -33,13 +33,9 @@ from core.models import (
 )
 from storage.database import Database
 from judge.llm_judge import LLMJudge, response_text
+from runner.budget import BudgetExceededError, CostTracker   # BudgetExceededError re-exported here
 
 logger = logging.getLogger(__name__)
-
-
-class BudgetExceededError(Exception):
-    """Raised when the experiment cost exceeds the configured budget."""
-    pass
 
 
 class ExperimentExecutor:
@@ -68,9 +64,13 @@ class ExperimentExecutor:
         self.client = async_client
         self.config = config
         self.on_progress = on_progress
-        self._total_cost = 0.0
+        # One tracker for runs AND judge calls: the budget covers the whole experiment.
+        self.costs = CostTracker(config.budget_usd)
+        self._run_cost = 0.0
         self._completed_runs = 0
         self._failed_runs = 0
+        self._budget_skipped_runs = 0
+        self._budget_blocked_evals = 0
 
     async def execute(
         self,
@@ -84,8 +84,37 @@ class ExperimentExecutor:
         DESIGN: Creates all run records FIRST (as pending),
         then executes them. This enables resume-on-crash:
         if we restart, we skip already-completed runs.
+
+        The experiment always ends with a status that matches what happened:
+        COMPLETED, PAUSED (budget reached or interrupted: pending runs remain)
+        or FAILED (crashed, nothing completed, or the judge gave no scores).
         """
-        judge = LLMJudge(self.client, self.config)
+        judge = LLMJudge(self.client, self.config, cost_tracker=self.costs)
+        self.db.update_experiment_status(experiment_id, ExperimentStatus.RUNNING)
+        try:
+            summary = await self._run_and_evaluate(experiment_id, variants, tasks, judge)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            self.db.update_experiment_status(
+                experiment_id, ExperimentStatus.PAUSED,
+                error="Interrupted; unfinished runs are still pending")
+            raise
+        except Exception as e:
+            self.db.update_experiment_status(
+                experiment_id, ExperimentStatus.FAILED, error=f"{type(e).__name__}: {e}"[:500])
+            raise
+        finally:
+            if judge.cost_usd:
+                self.db.add_judge_cost(experiment_id, judge.cost_usd)
+
+        status, reason = self._final_status(experiment_id)
+        self.db.update_experiment_status(experiment_id, status, error=reason)
+        summary["status"] = status.value
+        summary["status_reason"] = reason
+        log = logger.info if status == ExperimentStatus.COMPLETED else logger.warning
+        log(f"[Executor] Experiment {status.value}: {summary}")
+        return summary
+
+    async def _run_and_evaluate(self, experiment_id, variants, tasks, judge) -> dict:
         semaphore = asyncio.Semaphore(self.config.max_concurrent_runs)
 
         # Create all pending run records upfront
@@ -93,8 +122,6 @@ class ExperimentExecutor:
         total_runs = len(all_runs)
         logger.info(f"[Executor] {total_runs} runs planned "
                     f"({len(variants)} variants × {len(tasks)} tasks × {self.config.repeats_per_task} repeats)")
-
-        self.db.update_experiment_status(experiment_id, ExperimentStatus.RUNNING)
 
         variant_map = {v.id: v for v in variants}
         task_map = {t.id: t for t in tasks}
@@ -105,12 +132,18 @@ class ExperimentExecutor:
             for run in all_runs
             if run.status == RunStatus.PENDING
         ]
+        results = await asyncio.gather(*run_tasks, return_exceptions=True)
 
-        # Execute all runs
-        completed_runs = await asyncio.gather(*run_tasks, return_exceptions=True)
-
-        # Filter successful runs for evaluation
-        successful_runs = [r for r in completed_runs if isinstance(r, Run) and r.status == RunStatus.COMPLETED]
+        successful_runs = []
+        for r in results:
+            if isinstance(r, BudgetExceededError):
+                self._budget_skipped_runs += 1     # never called: still pending in the DB
+            elif isinstance(r, BaseException):
+                logger.error(f"[Executor] run crashed outside its error handling: {r!r}")
+            elif r.status == RunStatus.COMPLETED:
+                successful_runs.append(r)
+        if self._budget_skipped_runs:
+            logger.warning(f"[Executor] budget reached: {self._budget_skipped_runs} run(s) not executed")
         logger.info(f"[Executor] {len(successful_runs)}/{total_runs} runs completed, starting evaluation")
 
         # Evaluate: group by task, then score
@@ -123,22 +156,39 @@ class ExperimentExecutor:
             # General path: score each run independently
             await self._evaluate_independently(judge, successful_runs, task_map)
 
-        summary = {
-            "total_runs": total_runs,
-            "completed": self._completed_runs,
-            "failed": self._failed_runs,
-            "total_cost_usd": round(self._total_cost, 6),
-            "judge_stats": judge.stats,
-        }
-
         failed_evals = judge.stats["evaluations_failed"]
         if failed_evals:
             logger.warning(f"[Executor] {failed_evals} evaluation(s) failed and are excluded "
                            f"from the results; see the 'error' column of the evaluations table")
 
-        self.db.update_experiment_status(experiment_id, ExperimentStatus.COMPLETED)
-        logger.info(f"[Executor] Experiment complete: {summary}")
-        return summary
+        return {
+            "total_runs": total_runs,
+            "completed": self._completed_runs,
+            "failed": self._failed_runs,
+            "skipped_budget": self._budget_skipped_runs,
+            "run_cost_usd": round(self._run_cost, 6),
+            "judge_cost_usd": round(judge.cost_usd, 6),
+            "total_cost_usd": round(self.costs.spent_usd, 6),
+            "judge_stats": judge.stats,
+        }
+
+    def _final_status(self, experiment_id) -> tuple[ExperimentStatus, str]:
+        """Decide the experiment status from what is actually in the database."""
+        if self._budget_skipped_runs or self._budget_blocked_evals:
+            return ExperimentStatus.PAUSED, (
+                f"Budget ${self.config.budget_usd:.4f} reached: {self._budget_skipped_runs} run(s) "
+                f"not executed (still pending), {self._budget_blocked_evals} evaluation(s) not judged. "
+                f"Results so far cover only part of the experiment.")
+        completed = self.db.count_runs(experiment_id, status=RunStatus.COMPLETED.value)
+        if completed == 0:
+            failed = self.db.count_runs(experiment_id, status=RunStatus.FAILED.value)
+            return ExperimentStatus.FAILED, f"No run completed ({failed} failed); see the runs' error column"
+        if not self.db.get_evaluations(experiment_id):
+            failed = self.db.count_failed_evaluations(experiment_id)
+            return ExperimentStatus.FAILED, (
+                f"The judge produced no scores ({failed} failed evaluation(s)); "
+                f"see the evaluations' error column")
+        return ExperimentStatus.COMPLETED, ""
 
     def _create_pending_runs(
         self, experiment_id: str, variants: list[Variant], tasks: list[Task]
@@ -168,6 +218,7 @@ class ExperimentExecutor:
                         task_id=task.id,
                         repeat_index=repeat,
                         prompt_rendered=rendered,
+                        model=variant.model,
                     )
                     self.db.save_run(run)
                     new_runs.append(run)
@@ -185,18 +236,20 @@ class ExperimentExecutor:
         run: Run,
         variant: Variant,
         semaphore: asyncio.Semaphore,
-    ) -> Run | Exception:
+    ) -> Run:
         """
         Execute one run: render prompt → call LLM → save result.
         The semaphore ensures we don't overwhelm the API.
+        Raises BudgetExceededError, without calling the API, when the run
+        could take spending past the budget; the run then stays PENDING.
         """
         async with semaphore:
-            # Check budget before each run
-            if self.config.budget_usd and self._total_cost >= self.config.budget_usd:
-                raise BudgetExceededError(
-                    f"Budget ${self.config.budget_usd:.4f} exceeded "
-                    f"(current: ${self._total_cost:.4f})"
-                )
+            run.model = variant.model
+            reservation = self.costs.reserve(
+                variant.model,
+                len(run.prompt_rendered) + len(variant.system_prompt or ""),
+                variant.max_tokens,
+            )
 
             start = time.perf_counter()
             try:
@@ -215,16 +268,15 @@ class ExperimentExecutor:
                     timeout=self.config.task_timeout_seconds,
                 )
 
-                run.response = response_text(response)
-                run.status = RunStatus.COMPLETED
+                # Tokens first: a reply with no text is still billed.
                 run.input_tokens = response.usage.input_tokens
                 run.output_tokens = response.usage.output_tokens
+                run.response = response_text(response)
+                run.status = RunStatus.COMPLETED
                 run.latency_ms = (time.perf_counter() - start) * 1000
                 run.completed_at = time.time()
-                setattr(run, 'model', variant.model)
 
                 self._completed_runs += 1
-                self._total_cost += run.cost_usd
 
                 logger.debug(f"[Run] ✓ {run.id} | {variant.name} | "
                              f"{run.input_tokens}in {run.output_tokens}out | "
@@ -254,6 +306,9 @@ class ExperimentExecutor:
                 logger.error(f"[Run] FAILED {run.id}: {e}")
 
             finally:
+                cost = run.cost_usd   # 0 unless the API returned token usage
+                self._run_cost += cost
+                self.costs.settle(reservation, cost)
                 self.db.save_run(run)
 
             return run
@@ -318,6 +373,8 @@ class ExperimentExecutor:
                         expected_output=task.expected_output,
                     )
                 except Exception as e:
+                    if isinstance(e, BudgetExceededError):
+                        self._budget_blocked_evals += 2
                     # Both runs lose their score: one round alone would reintroduce position bias.
                     logger.error(f"[BiasEval] judge FAILED task={task_id[:8]} repeat={repeat}: {e}")
                     eval_a = judge.failed_evaluation(run_a, e)
@@ -338,6 +395,8 @@ class ExperimentExecutor:
         try:
             ev = await judge.score_run(run, task.input, task.expected_output)
         except Exception as e:
+            if isinstance(e, BudgetExceededError):
+                self._budget_blocked_evals += 1
             logger.error(f"[Eval] judge FAILED run={run.id}: {e}")
             ev = judge.failed_evaluation(run, e)
         else:
@@ -360,6 +419,7 @@ class ExperimentExecutor:
             task_id=d["task_id"],
             repeat_index=d["repeat_index"],
             prompt_rendered=d["prompt_rendered"],
+            model=d.get("model") or "",
             response=d.get("response", ""),
             status=RunStatus(d["status"]),
             input_tokens=d.get("input_tokens", 0),

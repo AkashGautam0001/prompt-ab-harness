@@ -33,6 +33,7 @@ from core.models import (
     Variant, VariantResult, ExperimentConfig, WinReason
 )
 from storage.database import Database
+from core import pricing
 
 logger = logging.getLogger(__name__)
 
@@ -228,8 +229,14 @@ class ExperimentAnalyser:
         tokens_by_variant: dict[str, int] = {}
         cost_by_variant: dict[str, float] = {}
         failed_by_variant: dict[str, int] = {}
+        variant_models = {v.id: v.model for v in variants}
         for run in all_runs:
             vid = run["variant_id"]
+            # Every billed run costs money, including one that failed after the API answered.
+            if run["input_tokens"] or run["output_tokens"]:
+                model = run.get("model") or variant_models.get(vid, "")
+                cost_by_variant[vid] = cost_by_variant.get(vid, 0.0) + pricing.cost_usd(
+                    model, run["input_tokens"], run["output_tokens"])
             if run["status"] == "completed":
                 latency_by_variant.setdefault(vid, []).append(run["latency_ms"])
                 tokens_by_variant[vid] = tokens_by_variant.get(vid, 0) + \
@@ -249,7 +256,7 @@ class ExperimentAnalyser:
                     run_count=0, scores=[], mean_score=0, std_score=0,
                     median_score=0, min_score=0, max_score=0,
                     confidence_interval=(0, 0), win_rate=0,
-                    total_cost_usd=0, total_tokens=0, avg_latency_ms=0,
+                    total_cost_usd=cost_by_variant.get(vid, 0.0), total_tokens=0, avg_latency_ms=0,
                     failure_count=failed_by_variant.get(vid, 0),
                     category_scores={}, criteria_means={},
                 ))
@@ -367,6 +374,8 @@ class ExperimentAnalyser:
         """
         exp = self.db.get_experiment(experiment_id)
         cost_summary = self.db.get_experiment_cost_summary(experiment_id)
+        run_cost = sum(r.total_cost_usd for r in results)
+        judge_cost = (exp.get("judge_cost_usd") or 0.0) if exp else 0.0
 
         return {
             "experiment": {
@@ -374,6 +383,7 @@ class ExperimentAnalyser:
                 "name": exp["name"] if exp else "",
                 "description": exp["description"] if exp else "",
                 "status": exp["status"] if exp else "",
+                "status_reason": (exp.get("error") or "") if exp else "",
             },
             "config": config.to_dict(),
             "winner": {
@@ -393,6 +403,10 @@ class ExperimentAnalyser:
                                 (cost_summary.get("total_output", 0) or 0),
                 "avg_latency_ms": round(cost_summary.get("avg_latency", 0) or 0, 1),
                 "failed_runs": cost_summary.get("failed_count", 0) or 0,
+                "pending_runs": cost_summary.get("pending_count", 0) or 0,
+                "run_cost_usd": round(run_cost, 6),
+                "judge_cost_usd": round(judge_cost, 6),
+                "total_cost_usd": round(run_cost + judge_cost, 6),
                 # Judge failures: these runs have no score and are left out of every statistic.
                 "failed_evaluations": self.db.count_failed_evaluations(experiment_id),
             },
