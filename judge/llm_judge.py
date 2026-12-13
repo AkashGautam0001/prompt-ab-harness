@@ -50,6 +50,20 @@ Respond EXACTLY:
   </response_beta_scores>
 </evaluation>"""
 
+def response_text(response) -> str:
+    """Join the text blocks of a Messages API response.
+
+    The first content block is not always text (e.g. a thinking block), and
+    content can be empty, so never index content[0] directly.
+    Raises ValueError when the response carries no text at all.
+    """
+    parts = [b.text for b in (response.content or []) if getattr(b, "type", None) == "text"]
+    if not parts:
+        raise ValueError(
+            f"Response contained no text blocks (stop_reason={getattr(response, 'stop_reason', None)})"
+        )
+    return "".join(parts)
+
 def _extract_tag(text, tag):
     m = re.search(rf"<{re.escape(tag)}>\s*(.*?)\s*</{re.escape(tag)}>", text, re.DOTALL|re.IGNORECASE)
     return m.group(1).strip() if m else None
@@ -130,7 +144,7 @@ class LLMJudge:
                     temperature=self.config.judge_temperature,
                     system=JUDGE_SYSTEM,
                     messages=[{"role":"user","content":prompt}])
-                return resp.content[0].text
+                return response_text(resp)
             except anthropic.RateLimitError:
                 await asyncio.sleep(2**attempt)
             except Exception as e:

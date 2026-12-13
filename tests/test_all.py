@@ -654,5 +654,102 @@ class TestAnalyser:
         assert reason == WinReason.STATISTICAL_TIE
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# 7. END-TO-END EXECUTION (fake async client, no API)
+# ═════════════════════════════════════════════════════════════════════════════
+from types import SimpleNamespace as _NS
+
+
+def _text(t):
+    return _NS(type="text", text=t)
+
+
+_JUDGE_REPLY = (
+    "<evaluation><final_score>7</final_score>"
+    "<response_alpha_scores><overall>8</overall></response_alpha_scores>"
+    "<response_beta_scores><overall>6</overall></response_beta_scores>"
+    "</evaluation>"
+)
+
+
+class _FakeMessages:
+    """Stands in for AsyncAnthropic().messages. Records every request."""
+
+    def __init__(self, variant_content=None):
+        self.calls = []
+        self.variant_content = ([_text("an answer")] if variant_content is None
+                                else variant_content)
+
+    async def create(self, **kwargs):
+        from judge.llm_judge import JUDGE_SYSTEM
+        self.calls.append(kwargs)
+        is_judge = kwargs.get("system") == JUDGE_SYSTEM
+        content = [_text(_JUDGE_REPLY)] if is_judge else self.variant_content
+        return _NS(content=content, stop_reason="end_turn",
+                   usage=_NS(input_tokens=10, output_tokens=5))
+
+
+class TestEndToEndExecution:
+    def _harness(self, tmp_path, n_variants=2, repeats=2, variant_content=None):
+        from core.harness import ABTestHarness
+        h = ABTestHarness.create("E2E", db_path=str(tmp_path / "e2e.db"),
+                                 api_key="sk-test", repeats=repeats)
+        fake = _FakeMessages(variant_content)
+        h._client = _NS(messages=fake)
+        for i in range(n_variants):
+            h.add_variant(f"v{i}", f"Style {i}: {{{{task}}}}")
+        h.add_tasks(["Q1", "Q2", "Q3"])
+        return h, fake
+
+    def test_run_completes_with_bias_correction(self, tmp_path):
+        h, _ = self._harness(tmp_path)
+        results = h.run(show_progress=False)
+        assert h.db.count_runs(h.experiment_id, status="completed") == 2 * 3 * 2
+        assert len(h.db.get_evaluations(h.experiment_id)) == 2 * 3 * 2
+        assert h.db.get_experiment(h.experiment_id)["status"] == "completed"
+        assert {r.variant_name for r in results.variant_results} == {"v0", "v1"}
+
+    def test_run_completes_with_three_variants(self, tmp_path):
+        h, _ = self._harness(tmp_path, n_variants=3, repeats=1)
+        h.run(show_progress=False)
+        assert h.db.count_runs(h.experiment_id, status="completed") == 3 * 3
+        assert len(h.db.get_evaluations(h.experiment_id)) == 3 * 3
+
+    def test_each_run_uses_its_own_variant(self, tmp_path):
+        from judge.llm_judge import JUDGE_SYSTEM
+        h, fake = self._harness(tmp_path, repeats=1)
+        h.run(show_progress=False)
+        prompts = [c["messages"][0]["content"] for c in fake.calls
+                   if c.get("system") != JUDGE_SYSTEM]
+        assert sorted(prompts) == sorted(
+            f"Style {i}: Q{j}" for i in range(2) for j in range(1, 4))
+
+    def test_non_text_first_block_is_skipped(self, tmp_path):
+        content = [_NS(type="thinking", thinking=""), _text("real answer")]
+        h, _ = self._harness(tmp_path, repeats=1, variant_content=content)
+        h.run(show_progress=False)
+        runs = h.db.get_runs(h.experiment_id)
+        assert runs and all(r["response"] == "real answer" for r in runs)
+
+    def test_response_without_text_fails_run_cleanly(self, tmp_path):
+        h, _ = self._harness(tmp_path, repeats=1, variant_content=[])
+        h.run(show_progress=False)
+        runs = h.db.get_runs(h.experiment_id)
+        assert runs and all(r["status"] == "failed" for r in runs)
+        assert all("no text blocks" in r["error"] for r in runs)
+
+
+class TestResponseText:
+    def test_joins_text_blocks(self):
+        from judge.llm_judge import response_text
+        resp = _NS(content=[_text("a"), _NS(type="thinking", thinking="x"), _text("b")])
+        assert response_text(resp) == "ab"
+
+    def test_raises_without_text(self):
+        from judge.llm_judge import response_text
+        with pytest.raises(ValueError):
+            response_text(_NS(content=[], stop_reason="max_tokens"))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

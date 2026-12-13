@@ -32,7 +32,7 @@ from core.models import (
     ExperimentStatus, RunStatus, make_run, make_id
 )
 from storage.database import Database
-from judge.llm_judge import LLMJudge
+from judge.llm_judge import LLMJudge, response_text
 
 logger = logging.getLogger(__name__)
 
@@ -96,16 +96,10 @@ class ExperimentExecutor:
 
         self.db.update_experiment_status(experiment_id, ExperimentStatus.RUNNING)
 
-        # Execute all runs concurrently (bounded by semaphore)
-        run_tasks = [
-            self._execute_run(run, variant_map[run.variant_id], semaphore)
-            for run in all_runs
-            if run.status == RunStatus.PENDING
-        ]
         variant_map = {v.id: v for v in variants}
         task_map = {t.id: t for t in tasks}
 
-        # Rebuild with correct variant_map
+        # Execute all pending runs concurrently (bounded by semaphore)
         run_tasks = [
             self._execute_run(run, variant_map[run.variant_id], semaphore)
             for run in all_runs
@@ -216,7 +210,7 @@ class ExperimentExecutor:
                     timeout=self.config.task_timeout_seconds,
                 )
 
-                run.response = response.content[0].text
+                run.response = response_text(response)
                 run.status = RunStatus.COMPLETED
                 run.input_tokens = response.usage.input_tokens
                 run.output_tokens = response.usage.output_tokens

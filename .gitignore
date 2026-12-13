@@ -1,0 +1,20 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Test / tooling caches
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local secrets
+.env
+
+# Harness output: SQLite databases (incl. WAL files) and exported results
+*.db
+*.db-wal
+*.db-shm
+ab_results_*.json
+ab_results_*.csv
