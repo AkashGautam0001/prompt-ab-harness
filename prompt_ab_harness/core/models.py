@@ -1,5 +1,5 @@
 import uuid, time
-from core import pricing
+from prompt_ab_harness.core import pricing
 from dataclasses import dataclass, field
 from typing import Optional
 from enum import Enum
@@ -39,7 +39,8 @@ class Variant:
     system_prompt: Optional[str] = None
     description: str = ""
     model: str = "claude-haiku-4-5-20251001"
-    temperature: float = 0.7
+    # No temperature: the current API version (2026-10-21) rejects temperature,
+    # top_p and top_k on every model, so requests use the default sampling.
     max_tokens: int = 1024
     metadata: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
@@ -58,7 +59,6 @@ class Variant:
             "system_prompt": self.system_prompt,
             "description": self.description,
             "model": self.model,
-            "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
 
@@ -193,16 +193,24 @@ class VariantResult:
     failure_count: int
     category_scores: dict
     criteria_means: dict
+    # task_id -> mean score over that task's repeats: the unit of analysis
+    task_means: dict = field(default_factory=dict)
+
+    @property
+    def task_count(self):
+        return len(self.task_means)
 
     @property
     def is_reliable(self):
-        return self.run_count >= 5
+        # Repeats of one task are not independent evidence: count tasks.
+        return self.task_count >= 5
 
     def to_dict(self):
         return {
             "variant_id": self.variant_id,
             "variant_name": self.variant_name,
             "run_count": self.run_count,
+            "task_count": self.task_count,
             "mean_score": round(self.mean_score, 3),
             "std_score": round(self.std_score, 3),
             "median_score": round(self.median_score, 3),
@@ -228,7 +236,6 @@ class ExperimentConfig:
     description: str = ""
     repeats_per_task: int = 3
     judge_model: str = "claude-haiku-4-5-20251001"
-    judge_temperature: float = 0.0
     correct_position_bias: bool = True
     max_concurrent_runs: int = 5
     scoring_criteria: list = field(
@@ -250,7 +257,6 @@ class ExperimentConfig:
             "description": self.description,
             "repeats_per_task": self.repeats_per_task,
             "judge_model": self.judge_model,
-            "judge_temperature": self.judge_temperature,
             "correct_position_bias": self.correct_position_bias,
             "max_concurrent_runs": self.max_concurrent_runs,
             "scoring_criteria": self.scoring_criteria,

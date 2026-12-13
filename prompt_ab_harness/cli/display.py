@@ -40,17 +40,33 @@ def _score_color(score: float) -> str:
             return color
     return "white"
 
+def _icon(fancy: str, plain: str) -> str:
+    """fancy if the output can encode it, else plain. A Windows console on a
+    legacy code page (cp1252) cannot print emoji or block characters, and
+    writing them there raises UnicodeEncodeError."""
+    try:
+        fancy.encode(console.encoding or "utf-8")
+        return fancy
+    except (UnicodeEncodeError, LookupError):
+        return plain
+
 def _score_bar(score: float, width: int = 20) -> str:
     filled = int((score / 10) * width)
-    return "█" * filled + "░" * (width - filled)
+    return _icon("█", "#") * filled + _icon("░", ".") * (width - filled)
+
+def _effect_text(analysis: dict) -> str:
+    d = analysis.get("effect_size_d")
+    if d is None:
+        return "paired d_z: not finite — every task differs by the same amount"
+    return f"paired d_z = {d:.2f}"
 
 
 def print_experiment_report(results):
     """Print the full experiment report to the terminal."""
-    from core.models import WinReason
+    from prompt_ab_harness.core.models import WinReason
 
     console.print()
-    console.rule(f"[bold cyan]📊 A/B Test Report: {results.experiment_name}[/bold cyan]")
+    console.rule(f"[bold cyan]{_icon('📊 ', '')}A/B Test Report: {results.experiment_name}[/bold cyan]")
     console.print(f"[dim]Experiment ID: {results.experiment_id}[/dim]\n")
 
     # ── STATUS WARNING ───────────────────────────────────────────────────────
@@ -68,15 +84,15 @@ def print_experiment_report(results):
     if results.winner:
         if results.is_conclusive():
             winner_text = (
-                f"[bold green]🏆 WINNER: {results.winner.variant_name}[/bold green]\n"
+                f"[bold green]{_icon('🏆 ', '')}WINNER: {results.winner.variant_name}[/bold green]\n"
                 f"[green]{results.analysis.get('conclusion', '')}[/green]\n"
                 f"Effect size: [bold]{results.analysis.get('effect_size', 'unknown')}[/bold] "
-                f"(Cohen's d = {results.analysis.get('cohens_d', 0):.2f})"
+                f"({_effect_text(results.analysis)})"
             )
             border = "green"
         else:
             winner_text = (
-                f"[yellow]⚖️ INCONCLUSIVE: {results.winner.variant_name} leads but not significantly[/yellow]\n"
+                f"[yellow]{_icon('⚖️ ', '')}INCONCLUSIVE: {results.winner.variant_name} leads but not significantly[/yellow]\n"
                 f"[dim]{results.analysis.get('conclusion', '')}[/dim]"
             )
             border = "yellow"
@@ -97,14 +113,16 @@ def print_experiment_report(results):
     table.add_column("±StdDev",    justify="center")
     table.add_column("95% CI",     justify="center", min_width=14)
     table.add_column("Win Rate",   justify="center")
-    table.add_column("Runs",       justify="center")
+    table.add_column("Tasks/Runs", justify="center")
     table.add_column("Tokens",     justify="right")
     table.add_column("Cost",       justify="right")
 
     for i, r in enumerate(results.variant_results):
-        is_winner = results.winner and r.variant_id == results.winner.variant_id
+        # Only a statistically supported winner gets the trophy.
+        is_winner = (results.winner and results.is_conclusive()
+                     and r.variant_id == results.winner.variant_id)
         color = _score_color(r.mean_score)
-        prefix = "🏆 " if is_winner else "   "
+        prefix = _icon("🏆 ", "* ") if is_winner else "   "
         bar = _score_bar(r.mean_score)
         ci_lo, ci_hi = r.confidence_interval
         name_style = "bold green" if is_winner else "white"
@@ -116,7 +134,7 @@ def print_experiment_report(results):
             f"[dim]±{r.std_score:.2f}[/dim]",
             f"[dim][{ci_lo:.2f}, {ci_hi:.2f}][/dim]",
             f"[cyan]{r.win_rate:.0%}[/cyan]",
-            f"[dim]{r.run_count}[/dim]",
+            f"[dim]{r.task_count}/{r.run_count}[/dim]",
             f"[dim]{r.total_tokens:,}[/dim]",
             f"[dim]${r.total_cost_usd:.4f}[/dim]",
         )

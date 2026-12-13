@@ -33,14 +33,14 @@ from typing import Optional
 
 import anthropic
 
-from core.models import (
+from prompt_ab_harness.core.models import (
     Variant, Task, ExperimentConfig, VariantResult, WinReason,
     make_variant, make_task, make_id
 )
-from storage.database import Database
-from runner.executor import ExperimentExecutor
-from judge.llm_judge import LLMJudge
-from analysis.stats import ExperimentAnalyser
+from prompt_ab_harness.storage.database import Database
+from prompt_ab_harness.runner.executor import ExperimentExecutor
+from prompt_ab_harness.judge.llm_judge import LLMJudge
+from prompt_ab_harness.analysis.stats import ExperimentAnalyser
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ class ExperimentResults:
 
     def print_report(self):
         """Pretty-print the results to the terminal."""
-        from cli.display import print_experiment_report
+        from prompt_ab_harness.cli.display import print_experiment_report
         print_experiment_report(self)
 
     def export_json(self, path: str = ""):
@@ -226,12 +226,15 @@ class ABTestHarness:
         template: str,
         system_prompt: Optional[str] = None,
         model: str = "claude-haiku-4-5-20251001",
-        temperature: float = 0.7,
+        temperature: Optional[float] = None,
         max_tokens: int = 1024,
         description: str = "",
     ) -> "ABTestHarness":
         """
         Add a prompt variant to test.
+
+        temperature is accepted for backward compatibility but ignored: the
+        current Anthropic API rejects it, so every request uses the default.
 
         Returns self for method chaining:
           harness.add_variant("A", "...").add_variant("B", "...").add_tasks(...)
@@ -241,10 +244,12 @@ class ABTestHarness:
             template=template,
             system_prompt=system_prompt,
             model=model,
-            temperature=temperature,
             max_tokens=max_tokens,
             description=description,
         )
+        if temperature is not None:
+            logger.warning(f"[Harness] Variant '{name}': temperature={temperature} is ignored; "
+                           f"the Anthropic API no longer accepts it (default sampling is used)")
         self._variants.append(variant)
         self.db.save_variant(variant, self.experiment_id)
         logger.info(f"[Harness] Added variant '{name}' ({variant.id})")

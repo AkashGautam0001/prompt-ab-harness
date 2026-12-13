@@ -15,7 +15,7 @@ WHY RESERVE BEFORE CALLING:
 import logging
 from typing import Optional
 
-from core import pricing
+from prompt_ab_harness.core import pricing
 
 logger = logging.getLogger(__name__)
 

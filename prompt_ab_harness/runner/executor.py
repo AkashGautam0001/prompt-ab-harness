@@ -38,13 +38,13 @@ from typing import Optional, Callable
 
 import anthropic
 
-from core.models import (
+from prompt_ab_harness.core.models import (
     Variant, Task, Run, ExperimentConfig, ExperimentStatus, RunStatus, make_run,
 )
-from core import pricing
-from storage.database import Database
-from judge.llm_judge import LLMJudge, response_text
-from runner.budget import BudgetExceededError, CostTracker   # BudgetExceededError re-exported here
+from prompt_ab_harness.core import pricing
+from prompt_ab_harness.storage.database import Database
+from prompt_ab_harness.judge.llm_judge import LLMJudge, response_text
+from prompt_ab_harness.runner.budget import BudgetExceededError, CostTracker   # BudgetExceededError re-exported here
 
 logger = logging.getLogger(__name__)
 
@@ -301,7 +301,6 @@ class ExperimentExecutor:
                 kwargs = {
                     "model": variant.model,
                     "max_tokens": variant.max_tokens,
-                    "temperature": variant.temperature,
                     "messages": [{"role": "user", "content": run.prompt_rendered}],
                     # Per-request timeout; the SDK retries timeouts, 429, 5xx and
                     # connection errors itself (max_retries on the client).

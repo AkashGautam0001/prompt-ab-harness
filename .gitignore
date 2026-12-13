@@ -18,3 +18,8 @@ venv/
 *.db-shm
 ab_results_*.json
 ab_results_*.csv
+
+# Packaging build output
+*.egg-info/
+build/
+dist/

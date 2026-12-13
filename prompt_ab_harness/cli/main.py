@@ -1,23 +1,21 @@
 """
-cli/main.py — Command-Line Interface
+prompt_ab_harness/cli/main.py — Command-Line Interface (`prompt-ab`)
 ══════════════════════════════════════
 Commands:
-  python -m cli.main run      --config experiment.json
-  python -m cli.main list
-  python -m cli.main show     --id exp_abc12345
-  python -m cli.main export   --id exp_abc12345 --format json
-  python -m cli.main delete   --id exp_abc12345
-  python -m cli.main resume   --id exp_abc12345 [--retry-failed] [--budget 5.0]
-  python -m cli.main quick    --file tasks.txt
+  prompt-ab run      --config experiment.json
+  prompt-ab list
+  prompt-ab show     --id exp_abc12345
+  prompt-ab export   --id exp_abc12345 --format json
+  prompt-ab delete   --id exp_abc12345
+  prompt-ab resume   --id exp_abc12345 [--retry-failed] [--budget 5.0]
+  prompt-ab quick
 """
 
 import argparse
 import json
 import sys
-import os
 import logging
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,7 +27,7 @@ for noisy in ("httpx", "anthropic", "urllib3"):
 
 def cmd_run(args):
     """Run an experiment from a config JSON file."""
-    from core.harness import ABTestHarness
+    from prompt_ab_harness.core.harness import ABTestHarness
 
     with open(args.config) as f:
         cfg = json.load(f)
@@ -52,7 +50,7 @@ def cmd_run(args):
             template=v["template"],
             system_prompt=v.get("system_prompt"),
             model=v.get("model", "claude-haiku-4-5-20251001"),
-            temperature=v.get("temperature", 0.7),
+            temperature=v.get("temperature"),   # ignored with a warning if present
         )
 
     tasks = cfg.get("tasks", [])
@@ -81,7 +79,7 @@ def cmd_run(args):
 
 def cmd_resume(args):
     """Continue a paused, interrupted or partly failed experiment."""
-    from core.harness import ABTestHarness
+    from prompt_ab_harness.core.harness import ABTestHarness
 
     kwargs = {} if args.budget is None else {"budget_usd": args.budget}
     try:
@@ -100,8 +98,8 @@ def cmd_resume(args):
 
 def cmd_list(args):
     """List all experiments in the database."""
-    from storage.database import Database
-    from cli.display import print_experiment_list
+    from prompt_ab_harness.storage.database import Database
+    from prompt_ab_harness.cli.display import print_experiment_list
 
     db = Database(args.db)
     experiments = db.list_experiments(limit=50)
@@ -110,11 +108,11 @@ def cmd_list(args):
 
 def cmd_show(args):
     """Show results for a specific experiment."""
-    from storage.database import Database
-    from analysis.stats import ExperimentAnalyser
-    from core.models import ExperimentConfig
-    from core.harness import ExperimentResults
-    from core.models import WinReason
+    from prompt_ab_harness.storage.database import Database
+    from prompt_ab_harness.analysis.stats import ExperimentAnalyser
+    from prompt_ab_harness.core.models import ExperimentConfig
+    from prompt_ab_harness.core.harness import ExperimentResults
+    from prompt_ab_harness.core.models import WinReason
     import json
 
     db = Database(args.db)
@@ -147,10 +145,10 @@ def cmd_show(args):
 
 def cmd_export(args):
     """Export experiment results to JSON or CSV."""
-    from storage.database import Database
-    from analysis.stats import ExperimentAnalyser
-    from core.models import ExperimentConfig, WinReason
-    from core.harness import ExperimentResults
+    from prompt_ab_harness.storage.database import Database
+    from prompt_ab_harness.analysis.stats import ExperimentAnalyser
+    from prompt_ab_harness.core.models import ExperimentConfig, WinReason
+    from prompt_ab_harness.core.harness import ExperimentResults
     import json
 
     db = Database(args.db)
@@ -188,7 +186,7 @@ def cmd_export(args):
 
 def cmd_delete(args):
     """Delete an experiment and all its data."""
-    from storage.database import Database
+    from prompt_ab_harness.storage.database import Database
 
     db = Database(args.db)
     exp = db.get_experiment(args.id)
@@ -206,7 +204,7 @@ def cmd_delete(args):
 
 def cmd_quick(args):
     """Quick experiment from command line — no config file needed."""
-    from core.harness import ABTestHarness
+    from prompt_ab_harness.core.harness import ABTestHarness
     import sys
 
     print("Quick A/B Test Setup")
@@ -255,17 +253,22 @@ def cmd_quick(args):
 
 
 def main():
+    # A Windows console on a legacy code page cannot encode emoji: print '?' instead of crashing.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         description="Prompt A/B Testing Harness",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python -m cli.main run --config examples/sentiment.json
-  python -m cli.main list
-  python -m cli.main show --id exp_abc12345
-  python -m cli.main export --id exp_abc12345 --format json
-  python -m cli.main resume --id exp_abc12345 --retry-failed --budget 5
-  python -m cli.main quick
+  prompt-ab run --config examples/support_tone.json
+  prompt-ab list
+  prompt-ab show --id exp_abc12345
+  prompt-ab export --id exp_abc12345 --format json
+  prompt-ab resume --id exp_abc12345 --retry-failed --budget 5
+  prompt-ab quick
         """
     )
     parser.add_argument("--db", default="prompt_ab.db", help="Database path")

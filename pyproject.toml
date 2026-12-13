@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prompt-ab-harness"
+version = "0.1.0"
+description = "A/B test prompt variants against each other, scored by an LLM judge with position-bias correction."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    # Tested with 2.20 (sends API version 2026-10-21, which rejects temperature/top_p/top_k).
+    "anthropic>=2.20,<3",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+prompt-ab = "prompt_ab_harness.cli.main:main"
+
+[tool.setuptools.packages.find]
+include = ["prompt_ab_harness*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

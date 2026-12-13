@@ -11,10 +11,7 @@ Run any example:
 """
 
 import sys
-import os
 import asyncio
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -30,7 +27,7 @@ def example_basic():
     - Method chaining makes setup readable
     - Results give you: winner, scores, CIs, and a cost summary
     """
-    from core.harness import ABTestHarness
+    from prompt_ab_harness import ABTestHarness
 
     harness = ABTestHarness.create(
         name="Basic Style Test",
@@ -87,7 +84,7 @@ def example_advanced():
     - expected_output enables the judge to check factual accuracy
     - Export to CSV for Excel / data analysis
     """
-    from core.harness import ABTestHarness
+    from prompt_ab_harness import ABTestHarness
 
     harness = ABTestHarness.create(
         name="Customer Support Tone",
@@ -147,7 +144,7 @@ async def example_async():
     - Can await multiple experiments concurrently
     - Status check while running
     """
-    from core.harness import ABTestHarness
+    from prompt_ab_harness import ABTestHarness
     import asyncio
 
     harness_1 = ABTestHarness.create(name="Async Test 1", repeats=2)
@@ -181,11 +178,11 @@ def example_analyse_only():
     USE CASE: You ran an experiment, want to try different statistical
     thresholds, or look at the data differently.
     """
-    from core.harness import ABTestHarness
-    from storage.database import Database
-    from analysis.stats import ExperimentAnalyser
-    from core.models import ExperimentConfig, WinReason
-    from core.harness import ExperimentResults
+    from prompt_ab_harness import ABTestHarness
+    from prompt_ab_harness.storage.database import Database
+    from prompt_ab_harness.analysis.stats import ExperimentAnalyser
+    from prompt_ab_harness.core.models import ExperimentConfig, WinReason
+    from prompt_ab_harness.core.harness import ExperimentResults
 
     db = Database("prompt_ab.db")
     experiments = db.list_experiments(limit=1)
@@ -231,11 +228,11 @@ def example_noapi():
     - What confidence intervals mean
     - How bias correction works
     """
-    from analysis.stats import (
+    from prompt_ab_harness.analysis.stats import (
         mean, std, median, bootstrap_ci, cohens_d,
         compute_win_rate, effect_size_label, ci_overlap
     )
-    from core.models import WinReason, VariantResult
+    from prompt_ab_harness.core.models import WinReason, VariantResult
 
     print("\n" + "="*60)
     print("STATISTICS DEMONSTRATION — No API needed")
@@ -314,6 +311,9 @@ EXAMPLES = {
 }
 
 if __name__ == "__main__":
+    # A Windows console on a legacy code page cannot encode emoji: print '?' instead of crashing.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
     mode = sys.argv[1] if len(sys.argv) > 1 else "noapi"
     if mode not in EXAMPLES:
         print(f"Unknown example: {mode}")

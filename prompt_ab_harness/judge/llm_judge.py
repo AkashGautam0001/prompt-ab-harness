@@ -1,8 +1,8 @@
 import re, logging, html
 from typing import Optional
 import anthropic
-from core.models import Run, Evaluation, ExperimentConfig, make_evaluation
-from core import pricing
+from prompt_ab_harness.core.models import Run, Evaluation, ExperimentConfig, make_evaluation
+from prompt_ab_harness.core import pricing
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +230,6 @@ class LLMJudge:
         try:
             resp = await self.client.messages.create(
                 model=model, max_tokens=JUDGE_MAX_TOKENS,
-                temperature=self.config.judge_temperature,
                 system=JUDGE_SYSTEM,
                 messages=[{"role":"user","content":prompt}])
             cost = pricing.cost_usd(model, resp.usage.input_tokens, resp.usage.output_tokens)

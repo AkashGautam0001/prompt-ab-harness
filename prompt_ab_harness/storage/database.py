@@ -2,7 +2,7 @@ import sqlite3, json, logging, time
 from pathlib import Path
 from typing import Optional
 from contextlib import contextmanager
-from core.models import Variant, Task, Run, Evaluation, ExperimentConfig, ExperimentStatus, RunStatus
+from prompt_ab_harness.core.models import Variant, Task, Run, Evaluation, ExperimentConfig, ExperimentStatus, RunStatus
 
 logger = logging.getLogger(__name__)
 
@@ -132,13 +132,14 @@ class Database:
             conn.execute("INSERT OR REPLACE INTO variants (id,experiment_id,name,template,system_prompt,description,model,temperature,max_tokens,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (variant.id, experiment_id, variant.name, variant.template,
                  variant.system_prompt or "", variant.description, variant.model,
-                 variant.temperature, variant.max_tokens, json.dumps(variant.metadata), variant.created_at))
+                 None,  # temperature column kept for old databases; no longer sent to the API
+                 variant.max_tokens, json.dumps(variant.metadata), variant.created_at))
 
     def get_variants(self, experiment_id):
         with self._conn() as conn:
             rows = conn.execute("SELECT * FROM variants WHERE experiment_id=? ORDER BY created_at", (experiment_id,)).fetchall()
             return [Variant(id=r["id"],name=r["name"],template=r["template"],system_prompt=r["system_prompt"] or None,
-                           description=r["description"],model=r["model"],temperature=r["temperature"],
+                           description=r["description"],model=r["model"],
                            max_tokens=r["max_tokens"],metadata=json.loads(r["metadata_json"]),created_at=r["created_at"]) for r in rows]
 
     def save_task(self, task, experiment_id):

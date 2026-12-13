@@ -14,26 +14,33 @@ WHY STATISTICS MATTER IN A/B TESTING:
   The second statement requires math. This module does that math.
 
 KEY CONCEPTS USED:
-  1. Mean + StdDev      → central tendency and spread
-  2. Confidence Interval → range where true mean likely falls (95% CI)
-  3. Cohen's d          → effect size (is the difference meaningful?)
-  4. Win rate           → head-to-head: how often does A beat B per task?
-  5. Bootstrap CI       → non-parametric CI (works with small samples)
+  1. The TASK is the unit  → repeats of one task share its difficulty, so they
+                             are averaged first; counting them as independent
+                             samples makes confidence intervals far too narrow.
+  2. Paired comparison     → every variant answers the same tasks, so compare
+                             them task by task (difference per task), which
+                             removes task difficulty from the noise.
+  3. Bootstrap CI          → non-parametric CI over tasks (no normality assumed)
+  4. Paired effect size    → mean difference / SD of differences (d_z):
+                             is the difference meaningful, not just detectable?
+  5. Win rate              → share of tasks a variant wins (ties split)
 
-WHEN TO DECLARE A WINNER:
-  DO:    Mean difference > 0.5 points + CI doesn't overlap + n ≥ 10
-  DON'T: Mean difference of 0.2 + wide CI + n = 5
+WHEN TO DECLARE A WINNER (top two variants):
+  ≥ min_samples tasks scored for both + 95% CI of the per-task difference
+  excludes 0 + effect size at least "small" (d_z ≥ 0.2). Otherwise: tie.
+  With 3+ variants only the top two are tested, so treat the result as a
+  lead, not a ranking of all variants.
 """
 
 import math
 import random
 import logging
 from typing import Optional
-from core.models import (
+from prompt_ab_harness.core.models import (
     Variant, VariantResult, ExperimentConfig, WinReason
 )
-from storage.database import Database
-from core import pricing
+from prompt_ab_harness.storage.database import Database
+from prompt_ab_harness.core import pricing
 
 logger = logging.getLogger(__name__)
 
@@ -125,9 +132,11 @@ def cohens_d(group_a: list[float], group_b: list[float]) -> float:
         / (len(group_a) + len(group_b) - 2)
     ) if (len(group_a) + len(group_b) - 2) > 0 else 1.0
 
+    diff = abs(mean(group_a) - mean(group_b))
     if pooled_std == 0:
-        return 0.0
-    return abs(mean(group_a) - mean(group_b)) / pooled_std
+        # No spread at all: any difference is as large as an effect can be.
+        return 0.0 if diff == 0 else math.inf
+    return diff / pooled_std
 
 
 def compute_win_rate(
@@ -137,6 +146,8 @@ def compute_win_rate(
 ) -> float:
     """
     Win rate: fraction of tasks where this variant has the highest mean score.
+    A tie is split: k variants tied for the top each get 1/k of that task.
+    Only variants scored on a task take part in it (a missing score is not a 0).
 
     WHY WIN RATE alongside mean score:
       Mean score measures absolute quality.
@@ -150,16 +161,19 @@ def compute_win_rate(
     for task_id, variant_scores in scores_by_task.items():
         if variant_id not in variant_scores:
             continue
-        my_mean = mean(variant_scores.get(variant_id, [0]))
+        my_mean = mean(variant_scores[variant_id])
         others_means = [
-            mean(variant_scores.get(vid, [0]))
-            for vid in all_variant_ids if vid != variant_id
+            mean(variant_scores[vid])
+            for vid in all_variant_ids if vid != variant_id and variant_scores.get(vid)
         ]
         if not others_means:
             continue
         total += 1
-        if my_mean >= max(others_means):
+        top = max(others_means)
+        if my_mean > top:
             wins += 1
+        elif my_mean == top:
+            wins += 1 / (1 + others_means.count(top))
 
     return wins / total if total > 0 else 0.0
 
@@ -167,6 +181,27 @@ def compute_win_rate(
 def ci_overlap(ci_a: tuple, ci_b: tuple) -> bool:
     """True if two confidence intervals overlap."""
     return not (ci_a[1] < ci_b[0] or ci_b[1] < ci_a[0])
+
+
+def task_means(scores_by_task: dict, variant_id: str) -> dict:
+    """{task_id: mean score of this variant's repeats on that task}."""
+    return {tid: mean(by_var[variant_id])
+            for tid, by_var in scores_by_task.items() if by_var.get(variant_id)}
+
+
+def paired_differences(a: dict, b: dict) -> list[float]:
+    """Per-task differences a - b, over the tasks both were scored on."""
+    return [a[t] - b[t] for t in sorted(a.keys() & b.keys())]
+
+
+def paired_effect_size(diffs: list[float]) -> float:
+    """d_z = mean difference / SD of the differences. inf when every task differs by the same amount."""
+    if not diffs:
+        return 0.0
+    m, s = mean(diffs), std(diffs)
+    if s == 0:
+        return 0.0 if m == 0 else math.inf
+    return abs(m) / s
 
 
 def effect_size_label(d: float) -> str:
@@ -262,7 +297,8 @@ class ExperimentAnalyser:
                 ))
                 continue
 
-            ci = bootstrap_ci(scores)
+            per_task = task_means(scores_by_task, vid)
+            ci = bootstrap_ci(list(per_task.values()))     # resample tasks, not runs
             wr = compute_win_rate(scores_by_task, vid, all_variant_ids)
             crit_means = {
                 k: mean(v) for k, v in criteria_by_variant.get(vid, {}).items()
@@ -274,7 +310,7 @@ class ExperimentAnalyser:
                 variant_name=variant.name,
                 run_count=len(scores),
                 scores=scores,
-                mean_score=mean(scores),
+                mean_score=mean(list(per_task.values())),   # every task weighs the same
                 std_score=std(scores),
                 median_score=median(scores),
                 min_score=min(scores),
@@ -287,6 +323,7 @@ class ExperimentAnalyser:
                 failure_count=failed_by_variant.get(vid, 0),
                 category_scores=category_scores.get(vid, {}),
                 criteria_means=crit_means,
+                task_means=per_task,
             ))
 
         return sorted(results, key=lambda r: r.mean_score, reverse=True)
@@ -294,27 +331,33 @@ class ExperimentAnalyser:
     def determine_winner(
         self,
         results: list[VariantResult],
-        min_samples: int = 3,
+        min_samples: int = 5,
     ) -> tuple[Optional[VariantResult], WinReason, dict]:
         """
-        Declare a winner based on statistical evidence.
+        Declare a winner between the top two variants, from paired per-task evidence.
 
         DECISION LOGIC:
-          1. Need at least min_samples to make any claim
-          2. If CIs overlap → statistical tie (inconclusive)
-          3. If CIs don't overlap → winner by higher mean
-          4. Also check effect size — ignore negligible differences
+          1. Need at least min_samples TASKS scored for both variants
+          2. Paired effect size d_z below 0.2 → equivalent (tie)
+          3. 95% bootstrap CI of the mean per-task difference includes 0 → inconclusive (tie)
+          4. Otherwise the variant ahead on the paired difference wins
 
-        Returns: (winner, reason, analysis_details)
+        Returns: (leader, reason, analysis_details). The leader is returned even
+        for a tie; check reason (STATISTICAL_TIE) before calling it a winner.
         """
         if len(results) < 2:
             return results[0] if results else None, WinReason.HIGHER_SCORE, {}
 
-        best = results[0]
-        second = results[1]
+        best, second = results[0], results[1]
+        diffs = paired_differences(best.task_means, second.task_means)
+        if diffs and mean(diffs) < 0:
+            # Ranked by overall mean, but behind on the tasks both answered: the pair decides.
+            best, second = second, best
+            diffs = [-x for x in diffs]
 
         analysis = {
-            "mean_difference": round(best.mean_score - second.mean_score, 3),
+            "paired_tasks": len(diffs),
+            "mean_difference": round(mean(diffs), 3) if diffs else round(best.mean_score - second.mean_score, 3),
             "winner_ci": best.confidence_interval,
             "runner_up_ci": second.confidence_interval,
             "ci_overlap": ci_overlap(best.confidence_interval, second.confidence_interval),
@@ -322,42 +365,37 @@ class ExperimentAnalyser:
             "samples": best.run_count,
         }
 
-        # Not enough data
-        if best.run_count < min_samples:
-            analysis["conclusion"] = "Insufficient data — run more tasks"
+        if len(diffs) < min_samples:
+            analysis["conclusion"] = (
+                f"Insufficient data — {len(diffs)} task(s) scored for both variants; "
+                f"need at least {min_samples}. Add tasks (repeats of the same tasks don't count)."
+            )
             return best, WinReason.STATISTICAL_TIE, analysis
 
-        # Check effect size
-        d = cohens_d(best.scores, second.scores)
-        analysis["cohens_d"] = round(d, 3)
+        d = paired_effect_size(diffs)
+        diff_ci = bootstrap_ci(diffs)
+        analysis["effect_size_d"] = None if math.isinf(d) else round(d, 3)
         analysis["effect_size"] = effect_size_label(d)
+        analysis["difference_ci"] = (round(diff_ci[0], 3), round(diff_ci[1], 3))
 
         if d < 0.2:
             analysis["conclusion"] = "Effect size negligible — variants are equivalent"
             return best, WinReason.STATISTICAL_TIE, analysis
 
-        # Check CI overlap
-        if ci_overlap(best.confidence_interval, second.confidence_interval):
+        if diff_ci[0] <= 0:
             analysis["conclusion"] = (
-                f"Confidence intervals overlap — results are inconclusive. "
-                f"Run more tasks to resolve."
+                f"95% CI of the per-task difference [{diff_ci[0]:.2f}, {diff_ci[1]:.2f}] "
+                f"includes 0 — inconclusive. Add more tasks to resolve."
             )
             return best, WinReason.STATISTICAL_TIE, analysis
 
+        d_text = "every task differs by the same amount" if math.isinf(d) else f"d_z={d:.2f}"
         analysis["conclusion"] = (
-            f"'{best.variant_name}' wins with mean {best.mean_score:.2f} vs "
-            f"{second.mean_score:.2f} (Cohen's d={d:.2f}, {effect_size_label(d)} effect)"
+            f"'{best.variant_name}' wins by {mean(diffs):.2f} points per task "
+            f"(95% CI [{diff_ci[0]:.2f}, {diff_ci[1]:.2f}], {len(diffs)} tasks, "
+            f"{d_text}, {effect_size_label(d)} effect)"
         )
-
-        # Determine primary win reason
-        if best.mean_score > second.mean_score:
-            reason = WinReason.HIGHER_SCORE
-        elif best.win_rate > second.win_rate:
-            reason = WinReason.MORE_WINS
-        else:
-            reason = WinReason.HIGHER_SCORE
-
-        return best, reason, analysis
+        return best, WinReason.HIGHER_SCORE, analysis
 
     def build_report(
         self,
@@ -392,8 +430,10 @@ class ExperimentAnalyser:
                 "reason": winner_reason.value if winner else None,
                 "conclusion": analysis_details.get("conclusion", ""),
                 "effect_size": analysis_details.get("effect_size", ""),
-                "cohens_d": analysis_details.get("cohens_d"),
+                "effect_size_d": analysis_details.get("effect_size_d"),
                 "mean_difference": analysis_details.get("mean_difference"),
+                "difference_ci": analysis_details.get("difference_ci"),
+                "paired_tasks": analysis_details.get("paired_tasks"),
                 "ci_overlap": analysis_details.get("ci_overlap"),
             },
             "variants": [r.to_dict() for r in results],
